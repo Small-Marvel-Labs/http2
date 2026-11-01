@@ -236,6 +236,10 @@ pub struct Settings {
     experimental_settings: Option<ExperimentalSettings>,
     // Settings order
     settings_order: SettingsOrder,
+    /// The exact parameters to encode, when set by `set_wire`.
+    wire: Option<Vec<(u16, u32)>>,
+    /// Whether the connection sends it of its own accord (see `Settings::set_own`).
+    own: bool,
 }
 
 /// A struct representing a single HTTP/2 setting that can be sent in a SETTINGS
@@ -281,6 +285,24 @@ impl Settings {
 
     pub fn is_ack(&self) -> bool {
         self.flags.is_ack()
+    }
+
+    /// Marks it sent of the connection's own accord, rather than for a peer a caller
+    /// relays (see `Control::relay_received`), so its acknowledgement goes to no one.
+    pub(crate) fn set_own(&mut self) {
+        self.own = true;
+    }
+
+    /// Whether the connection sends it of its own accord (see [`Self::set_own`]).
+    pub(crate) fn is_own(&self) -> bool {
+        self.own
+    }
+
+    /// Whether it is exactly a caller's parameters (see [`Self::set_wire`]), whose
+    /// MAX_HEADER_LIST_SIZE is advertised only: the header lists received stay bounded by
+    /// the default 16 MiB.
+    pub(crate) fn is_wire(&self) -> bool {
+        self.wire.is_some()
     }
 
     pub fn initial_window_size(&self) -> Option<u32> {
@@ -355,6 +377,30 @@ impl Settings {
         self.settings_order = settings_order;
     }
 
+    /// Encodes exactly `params`, `(identifier, value)` in order, unknown identifiers and
+    /// repeats included, and takes the known parameters' values from them, the last of a
+    /// repeated one winning, leaving the others unset.
+    pub fn set_wire(&mut self, params: Vec<(u16, u32)>) {
+        *self = Settings {
+            flags: self.flags,
+            ..Settings::default()
+        };
+        for &(id, value) in &params {
+            match SettingId::from(id) {
+                SettingId::HeaderTableSize => self.header_table_size = Some(value),
+                SettingId::EnablePush => self.enable_push = Some(value),
+                SettingId::MaxConcurrentStreams => self.max_concurrent_streams = Some(value),
+                SettingId::InitialWindowSize => self.initial_window_size = Some(value),
+                SettingId::MaxFrameSize => self.max_frame_size = Some(value),
+                SettingId::MaxHeaderListSize => self.max_header_list_size = Some(value),
+                SettingId::EnableConnectProtocol => self.enable_connect_protocol = Some(value),
+                SettingId::NoRfc7540Priorities => self.no_rfc7540_priorities = Some(value),
+                SettingId::Unknown(_) => {}
+            }
+        }
+        self.wire = Some(params);
+    }
+
     pub fn load(head: Head, payload: &[u8]) -> Result<Settings, Error> {
         debug_assert_eq!(head.kind(), crate::frame::Kind::Settings);
 
@@ -383,6 +429,15 @@ impl Settings {
 
         let mut settings = Settings::default();
         debug_assert!(!settings.flags.is_ack());
+        let wire: Vec<_> = payload
+            .chunks_exact(6)
+            .map(|p| {
+                (
+                    u16::from_be_bytes([p[0], p[1]]),
+                    u32::from_be_bytes([p[2], p[3], p[4], p[5]]),
+                )
+            })
+            .collect();
 
         for raw in payload.chunks(6) {
             if let Some(setting) = Setting::load(raw) {
@@ -443,10 +498,29 @@ impl Settings {
             }
         }
 
+        // Kept as received when the fields don't reproduce it (unknown identifiers,
+        // repeats, another order), for a caller relaying it.
+        if settings.params() != wire {
+            settings.wire = Some(wire);
+        }
+
         Ok(settings)
     }
 
-    fn payload_len(&self) -> usize {
+    /// The `(identifier, value)` pairs `encode` writes, in order.
+    pub(crate) fn params(&self) -> Vec<(u16, u32)> {
+        if let Some(wire) = &self.wire {
+            return wire.clone();
+        }
+        let mut params = Vec::new();
+        self.for_each(|setting| params.push((setting.id.into(), setting.value)));
+        params
+    }
+
+    pub(crate) fn payload_len(&self) -> usize {
+        if let Some(wire) = &self.wire {
+            return wire.len() * 6;
+        }
         let mut len = 0;
         self.for_each(|_| len += 6);
         len
@@ -460,6 +534,15 @@ impl Settings {
         tracing::trace!("encoding SETTINGS; len={}", payload_len);
 
         head.encode(payload_len, dst);
+
+        if let Some(wire) = &self.wire {
+            for &(id, value) in wire {
+                tracing::trace!("encoding setting; id={id:#x} val={value}");
+                dst.put_u16(id);
+                dst.put_u32(value);
+            }
+            return;
+        }
 
         // Encode the settings
         self.for_each(|setting| {

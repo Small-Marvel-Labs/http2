@@ -53,11 +53,38 @@ pub(super) struct Prioritize {
     /// Stream ID of the last stream opened.
     last_opened_id: StreamId,
 
+    /// The newest stream whose HEADERS went out.
+    headers_sent: StreamId,
+
+    /// Whether the stream at the front of `pending_send` has frames following its HEADERS
+    /// still to go out (see `Stream::following`), which no stream opening goes ahead of.
+    sending_following: bool,
+
     /// What `DATA` frame is currently being sent in the codec.
     in_flight_data_frame: InFlightData,
 
     /// The maximum amount of bytes a stream should buffer.
     max_buffer_size: usize,
+
+    /// The flow-controlled octets of the DATA frames sent so far.
+    data_sent: u64,
+
+    /// The peer's relayed SETTINGS frames a HEADERS just written acknowledged, to apply
+    /// before any frame after it goes (see `Self::take_relayed_acked`).
+    relayed_acked: Vec<frame::Settings>,
+
+    /// The `on_sent` callbacks of the streams whose frames all went to the codec, called
+    /// once it flushed them to the transport (see `SendStream::on_sent`).
+    flushed: OnFlushed,
+}
+
+#[derive(Default)]
+struct OnFlushed(Vec<Box<dyn FnOnce() + std::marker::Send>>);
+
+impl fmt::Debug for OnFlushed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("OnFlushed").field(&self.0.len()).finish()
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -101,9 +128,54 @@ impl Prioritize {
             pending_open: store::Queue::new(),
             flow,
             last_opened_id: StreamId::ZERO,
+            headers_sent: StreamId::ZERO,
+            sending_following: false,
             in_flight_data_frame: InFlightData::Nothing,
             max_buffer_size: config.local_max_buffer_size,
+            data_sent: 0,
+            relayed_acked: Vec::new(),
+            flushed: OnFlushed::default(),
         }
+    }
+
+    /// Holds `stream`'s `on_sent` callback, once nothing it queued is still to go, until the
+    /// codec flushed what it took (see `poll_complete`); whether it did.
+    fn hold_sent(&mut self, stream: &mut store::Ptr) -> bool {
+        let Some(sent) = stream.take_sent() else {
+            return false;
+        };
+        self.flushed.0.push(sent);
+        true
+    }
+
+    /// [`Self::hold_sent`], waking the connection (`task`) to flush the codec.
+    pub fn queue_sent(&mut self, stream: &mut store::Ptr, task: &mut Option<Waker>) {
+        if self.hold_sent(stream) {
+            if let Some(task) = task.take() {
+                task.wake();
+            }
+        }
+    }
+
+    /// The peer's relayed SETTINGS frames the HEADERS written last acknowledged (see
+    /// `frame::Leading::RelayedAck`): `poll_complete` writes nothing more until they apply.
+    pub(crate) fn take_relayed_acked(&mut self) -> Vec<frame::Settings> {
+        std::mem::take(&mut self.relayed_acked)
+    }
+
+    /// The newest stream whose HEADERS went out.
+    pub(crate) fn headers_sent(&self) -> StreamId {
+        self.headers_sent
+    }
+
+    /// Whether a stream waits for the peer to let it open.
+    pub(crate) fn has_pending_open(&self) -> bool {
+        !self.pending_open.is_empty()
+    }
+
+    /// The flow-controlled octets of the DATA frames sent so far.
+    pub(crate) fn data_sent(&self) -> u64 {
+        self.data_sent
     }
 
     pub(crate) fn max_buffer_size(&self) -> usize {
@@ -170,8 +242,9 @@ impl Prioritize {
             }
         }
 
-        // Update the buffered data counter
-        stream.buffered_send_data += sz as usize;
+        // Update the buffered data counter, its padding counting as it does
+        let padding = frame.planned_padding_len();
+        stream.buffered_send_data += sz as usize + padding;
 
         let _span =
             tracing::trace_span!("send_data", sz, requested = stream.requested_send_capacity);
@@ -207,7 +280,8 @@ impl Prioritize {
         // Sending out zero length data frames can be done to signal
         // end-of-stream.
         //
-        if stream.send_flow.available() > 0 || stream.buffered_send_data == 0 {
+        // Its planned padding aside, which `pop_frame` sends as the window allows.
+        if stream.send_flow.available() > 0 || stream.buffered_send_data == padding {
             // The stream currently has capacity to send the data frame, so
             // queue it up and notify the connection task.
             self.queue_frame(frame.into(), buffer, stream, task);
@@ -334,6 +408,66 @@ impl Prioritize {
             // Re-assign all capacity to the connection
             self.assign_connection_capacity(available, stream, counts);
         }
+    }
+
+    /// Takes the `padding_len` bytes a DATA frame's padding counted for off the stream's
+    /// buffered data, once it goes unpadded, and gives the connection back the capacity
+    /// assigned for them.
+    fn drop_padding(&mut self, padding_len: usize, stream: &mut store::Ptr, counts: &mut Counts) {
+        stream.buffered_send_data -= padding_len;
+        stream.requested_send_capacity = stream
+            .requested_send_capacity
+            .saturating_sub(padding_len as WindowSize);
+        let available = stream.send_flow.available().as_size();
+        if available > stream.requested_send_capacity {
+            let excess = available - stream.requested_send_capacity;
+            // TODO: proper error handling
+            let _res = stream.send_flow.claim_capacity(excess);
+            debug_assert!(_res.is_ok());
+            self.assign_connection_capacity(excess, stream, counts);
+        }
+    }
+
+    /// Lets each empty DATA frame leading `headers`, a stream's trailers, take the window
+    /// its padding does from the stream's and the connection's, as a padded DATA frame
+    /// does, else go unpadded.
+    fn pad_leading_data(
+        &mut self,
+        headers: &mut frame::Headers,
+        stream: &mut store::Ptr,
+        max_len: usize,
+    ) {
+        let mut leading = headers.take_leading();
+        for frame in &mut leading {
+            let frame::Leading::EmptyData(_, padding) = frame else {
+                continue;
+            };
+            let Some(pad) = *padding else {
+                continue;
+            };
+            let len = WindowSize::from(pad) + 1;
+            if len as usize <= max_len
+                && len <= stream.send_flow.window_size()
+                && len <= self.flow.available().as_size()
+                && len <= self.flow.window_size()
+            {
+                // TODO: proper error handling
+                let _res = stream.send_flow.assign_capacity(len);
+                debug_assert!(_res.is_ok());
+                let _res = stream.send_flow.send_data(len);
+                debug_assert!(_res.is_ok());
+                let _res = self.flow.send_data(len);
+                debug_assert!(_res.is_ok());
+                self.data_sent += u64::from(len);
+                stream.data_sent += u64::from(len);
+            } else {
+                if let Some(layout) = &stream.body_layout {
+                    layout.padding_unsent(len as usize);
+                }
+                *padding = None;
+            }
+        }
+        headers.set_leading(leading);
     }
 
     /// Reclaim just reserved capacity, not buffered capacity, and re-assign
@@ -537,7 +671,19 @@ impl Prioritize {
                     if let Frame::Data(ref frame) = frame {
                         self.in_flight_data_frame = InFlightData::DataFrame(frame.payload().stream);
                     }
+                    if let Frame::Headers(ref frame) = frame {
+                        self.relayed_acked
+                            .extend(frame.leading().iter().filter_map(|leading| match leading {
+                                frame::Leading::RelayedAck(settings) => Some(settings.clone()),
+                                _ => None,
+                            }));
+                    }
                     dst.buffer(frame).expect("invalid frame");
+
+                    // The SETTINGS it acknowledged apply to the frames after it.
+                    if !self.relayed_acked.is_empty() {
+                        return Poll::Ready(Ok(()));
+                    }
 
                     // Ensure the codec is ready to try the loop again.
                     ready!(dst.poll_ready(cx))?;
@@ -548,6 +694,10 @@ impl Prioritize {
                 None => {
                     // Try to flush the codec.
                     ready!(dst.flush(cx))?;
+
+                    for sent in self.flushed.0.drain(..) {
+                        sent();
+                    }
 
                     // This might release a data frame...
                     if !self.reclaim_frame(buffer, store, dst) {
@@ -622,14 +772,22 @@ impl Prioritize {
             prioritized.inner.into_inner()
         });
 
-        if frame.payload().has_remaining() {
+        if frame.payload().has_remaining() || !frame.plan_mut().is_empty() {
             let mut stream = store.resolve(key);
+            stream.sending_planned = false;
 
             if eos {
                 frame.set_end_stream(true);
             }
 
+            // Its planned frames go whatever the window: an empty one takes none of it but
+            // for its padding, which `pop_frame` splits to fit. A stream reset since sends
+            // the rest only as far as it goes at once.
+            let planned = !frame.plan_mut().is_empty() || Self::flushes_before_reset(&stream);
             self.push_back_frame(frame.into(), buffer, &mut stream);
+            if planned {
+                self.pending_send.push(&mut stream);
+            }
 
             return true;
         }
@@ -663,14 +821,49 @@ impl Prioritize {
             tracing::trace!(?_frame, "dropping");
         }
 
+        stream.end_layout();
         stream.buffered_send_data = 0;
         stream.requested_send_capacity = 0;
         if let InFlightData::DataFrame(key) = self.in_flight_data_frame {
             if stream.key() == key {
                 // This stream could get cleaned up now - don't allow the buffered frame to get reclaimed.
                 self.in_flight_data_frame = InFlightData::Drop;
+                stream.sending_planned = false;
             }
         }
+        self.hold_sent(stream);
+    }
+
+    /// Drops the frames `stream` queued ahead of its RST_STREAM, which can't go at once
+    /// (see [`Self::flushes_before_reset`]).
+    fn drop_until_reset<B>(
+        &mut self,
+        buffer: &mut Buffer<Frame<B>>,
+        stream: &mut store::Ptr,
+        counts: &mut Counts,
+    ) {
+        while let Some(frame) = stream.pending_send.pop_front(buffer) {
+            if let Frame::Reset(_) = frame {
+                stream.pending_send.push_front(buffer, frame);
+                break;
+            }
+            tracing::trace!(?frame, "dropping");
+        }
+        stream.end_layout();
+        stream.buffered_send_data = 0;
+        stream.requested_send_capacity = 0;
+        stream.sending_planned = false;
+        self.reclaim_all_capacity(stream, counts);
+        self.pending_send.push(stream);
+    }
+
+    /// Whether `stream`'s client reset it, relayed, with frames still queued, which go
+    /// ahead of its RST_STREAM as far as they can at once (see `Send::send_reset`).
+    fn flushes_before_reset(stream: &Stream) -> bool {
+        matches!(
+            stream.state.get_user_reset(),
+            Some(reason) if reason != Reason::NO_ERROR && stream.cancel_reason == Some(reason)
+        )
     }
 
     pub fn clear_pending_send(&mut self, store: &mut Store, counts: &mut Counts) {
@@ -706,6 +899,7 @@ impl Prioritize {
             match self.pending_send.pop(store) {
                 Some(mut stream) => {
                     let _span = tracing::trace_span!("popped", ?stream.id, ?stream.state);
+                    self.sending_following = false;
 
                     // It's possible that this stream, besides having data to send,
                     // is also queued to send a reset, and thus is already in the queue
@@ -738,7 +932,58 @@ impl Prioritize {
                             // Get the amount of capacity remaining for stream's
                             // window.
                             let stream_capacity = stream.send_flow.available();
-                            let sz = frame.payload().remaining();
+                            let flushing = Self::flushes_before_reset(&stream);
+
+                            // The frame it goes as next, when laid out (see
+                            // `Data::plan_mut`): an empty one carries none of it.
+                            let planned = frame.plan_mut().front().copied();
+                            let sz = match planned {
+                                Some(planned) if !planned.data => 0,
+                                _ => frame.payload().remaining(),
+                            };
+
+                            // A padded frame goes whole, waiting for the capacity its
+                            // padding takes too, unless it must go at once: it then goes
+                            // unpadded. One the frame size, the stream's window or the
+                            // connection's capacity other streams don't hold can't take
+                            // whole goes split, its padding kept: as many of its octets as
+                            // fit go now, data first, so the window runs out (a peer
+                            // granting more only then still does), and the rest after, the
+                            // padding left on an empty frame of pad length `rest` once the
+                            // data went.
+                            let mut padding = planned.and_then(|planned| planned.padding);
+                            let mut padded_len = sz + padding.map_or(0, |pad| usize::from(pad) + 1);
+                            let fits = max_len.min(stream.send_flow.window_size() as usize).min(
+                                stream_capacity.as_size() as usize
+                                    + self.flow.available().as_size() as usize,
+                            );
+                            let mut rest = None;
+                            if padding.is_some()
+                                && flushing
+                                && padded_len > stream_capacity.as_size() as usize
+                            {
+                                self.drop_padding(padded_len - sz, &mut stream, counts);
+                                if let Some(layout) = &stream.body_layout {
+                                    layout.padding_unsent(padded_len - sz);
+                                }
+                                frame.plan_mut()[0].padding = None;
+                                padding = None;
+                            } else if let Some(pad) = padding {
+                                let take = fits.min(stream_capacity.as_size() as usize);
+                                if padded_len > fits && take > 0 {
+                                    if take <= sz {
+                                        padding = None;
+                                        rest = Some(pad);
+                                    } else {
+                                        let now = u8::try_from(take - sz - 1)
+                                            .expect("a split frame takes less than its padding");
+                                        padding = Some(now);
+                                        rest = Some(pad - now - 1);
+                                    }
+                                    padded_len = take;
+                                }
+                            }
+                            let padding_len = padding.map_or(0, |pad| WindowSize::from(pad) + 1);
 
                             tracing::trace!(
                                 sz,
@@ -751,8 +996,11 @@ impl Prioritize {
                             );
 
                             // Zero length data frames always have capacity to
-                            // be sent.
-                            if sz > 0 && stream_capacity == 0 {
+                            // be sent, but for their padding.
+                            if (sz > 0 && stream_capacity == 0)
+                                || (padding.is_some()
+                                    && padded_len > stream_capacity.as_size() as usize)
+                            {
                                 tracing::trace!("stream capacity is 0");
 
                                 // Ensure that the stream is waiting for
@@ -765,43 +1013,59 @@ impl Prioritize {
                                 // happen if the remote reduced the stream
                                 // window. In this case, we need to buffer the
                                 // frame and wait for a window update...
-                                stream.pending_send.push_front(buffer, frame.into());
+                                if flushing {
+                                    self.drop_until_reset(buffer, &mut stream, counts);
+                                } else {
+                                    stream.pending_send.push_front(buffer, frame.into());
+                                }
 
                                 continue;
                             }
 
                             // Only send up to the max frame length
                             let len = cmp::min(sz, max_len);
+                            let len = if rest.is_some() {
+                                cmp::min(len, padded_len - padding_len as usize)
+                            } else {
+                                len
+                            };
 
                             // Only send up to the stream's window capacity
                             let len =
                                 cmp::min(len, stream_capacity.as_size() as usize) as WindowSize;
 
+                            // The window its padding takes too
+                            let flow_len = len + padding_len;
+
                             // There *must* be be enough connection level
                             // capacity at this point.
-                            debug_assert!(len <= self.flow.window_size());
+                            debug_assert!(flow_len <= self.flow.window_size());
 
                             // Check if the stream level window the peer knows is available. In some
                             // scenarios, maybe the window we know is available but the window which
                             // peer knows is not.
-                            if len > 0 && len > stream.send_flow.window_size() {
-                                stream.pending_send.push_front(buffer, frame.into());
+                            if flow_len > 0 && flow_len > stream.send_flow.window_size() {
+                                if flushing {
+                                    self.drop_until_reset(buffer, &mut stream, counts);
+                                } else {
+                                    stream.pending_send.push_front(buffer, frame.into());
+                                }
                                 continue;
                             }
 
-                            tracing::trace!(len, "sending data frame");
+                            tracing::trace!(len, padding_len, "sending data frame");
 
                             // Update the flow control
                             {
                                 let _span = tracing::trace_span!("updating stream flow");
 
-                                stream.send_data(len, self.max_buffer_size);
+                                stream.send_data(flow_len, self.max_buffer_size);
 
                                 // Assign the capacity back to the connection that
                                 // was just consumed from the stream in the previous
                                 // line.
                                 // TODO: proper error handling
-                                let _res = self.flow.assign_capacity(len);
+                                let _res = self.flow.assign_capacity(flow_len);
                                 debug_assert!(_res.is_ok());
                             }
 
@@ -809,8 +1073,10 @@ impl Prioritize {
                                 let _span = tracing::trace_span!("updating connection flow");
 
                                 // TODO: proper error handling
-                                let _res = self.flow.send_data(len);
+                                let _res = self.flow.send_data(flow_len);
                                 debug_assert!(_res.is_ok());
+                                self.data_sent += u64::from(flow_len);
+                                stream.data_sent += u64::from(flow_len);
 
                                 // Wrap the frame's data payload to ensure that the
                                 // correct amount of data gets written.
@@ -818,8 +1084,27 @@ impl Prioritize {
                                 let eos = frame.is_end_stream();
                                 let len = len as usize;
 
-                                if frame.payload().remaining() > len {
+                                // The planned frame went once it carried its data.
+                                if planned.is_some() && len == sz {
+                                    match rest {
+                                        Some(pad) => {
+                                            let left = &mut frame.plan_mut()[0];
+                                            left.data = false;
+                                            left.padding = Some(pad);
+                                        }
+                                        None => {
+                                            frame.plan_mut().pop_front();
+                                        }
+                                    }
+                                }
+                                stream.sending_planned = !frame.plan_mut().is_empty();
+                                if frame.payload().remaining() > len || !frame.plan_mut().is_empty()
+                                {
                                     frame.set_end_stream(false);
+                                }
+                                frame.set_padding(padding);
+                                if frame.is_end_stream() {
+                                    stream.end_layout();
                                 }
                                 (eos, len)
                             };
@@ -846,15 +1131,29 @@ impl Prioritize {
                             }
                             Frame::PushPromise(pp)
                         }
-                        Some(frame) => frame.map(|_| {
-                            unreachable!(
-                                "Frame::map closure will only be called \
-                                 on DATA frames."
-                            )
-                        }),
+                        Some(mut frame) => {
+                            if let Frame::Headers(headers) = &mut frame {
+                                self.headers_sent = self.headers_sent.max(stream.id);
+                                self.pad_leading_data(headers, &mut stream, max_len);
+                            } else {
+                                stream.following = stream.following.saturating_sub(1);
+                            }
+                            if matches!(&frame, Frame::Headers(headers) if headers.is_end_stream())
+                                || matches!(frame, Frame::Reset(_))
+                            {
+                                stream.end_layout();
+                            }
+                            frame.map(|_| {
+                                unreachable!(
+                                    "Frame::map closure will only be called \
+                                     on DATA frames."
+                                )
+                            })
+                        }
                         None => {
                             if let Some(reason) = stream.state.get_scheduled_reset() {
                                 stream.set_reset(reason, Initiator::Library);
+                                stream.end_layout();
 
                                 let frame = frame::Reset::new(stream.id, reason);
                                 Frame::Reset(frame)
@@ -880,13 +1179,20 @@ impl Prioritize {
                         self.last_opened_id = stream.id;
                     }
 
-                    if !stream.pending_send.is_empty() || stream.state.is_scheduled_reset() {
+                    // The frames following its HEADERS go out right after it, ahead of any
+                    // other stream's.
+                    self.sending_following =
+                        stream.following > 0 && !stream.pending_send.is_empty();
+                    if self.sending_following {
+                        self.pending_send.push_front(&mut stream);
+                    } else if !stream.pending_send.is_empty() || stream.state.is_scheduled_reset() {
                         // TODO: Only requeue the sender IF it is ready to send
                         // the next frame. i.e. don't requeue it if the next
                         // frame is a data frame and the stream does not have
                         // any more capacity.
                         self.pending_send.push(&mut stream);
                     }
+                    self.hold_sent(&mut stream);
 
                     counts.transition_after(stream, is_pending_reset);
 
@@ -904,7 +1210,7 @@ impl Prioritize {
     ) -> Option<store::Ptr<'s>> {
         tracing::trace!("schedule_pending_open");
         // check for any pending open streams
-        if counts.can_inc_num_send_streams() {
+        if !self.sending_following && counts.can_inc_num_send_streams() {
             if let Some(mut stream) = self.pending_open.pop(store) {
                 tracing::trace!("schedule_pending_open; stream={:?}", stream.id);
 

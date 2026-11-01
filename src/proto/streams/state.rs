@@ -52,6 +52,9 @@ use self::Peer::*;
 #[derive(Clone)]
 pub struct State {
     inner: Inner,
+    /// Whether the peer reset it with NO_ERROR once it had ended its side (RFC 9113 §8.1):
+    /// what it received is whole.
+    reset_after_end: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -282,6 +285,8 @@ impl State {
                     _state,
                     queued
                 );
+                self.reset_after_end = frame.reason() == Reason::NO_ERROR
+                    && matches!(self.inner, HalfClosedRemote(..) | Closed(Cause::EndStream));
                 self.inner = Closed(Cause::Error(Error::remote_reset(
                     frame.stream_id(),
                     frame.reason(),
@@ -351,6 +356,13 @@ impl State {
         }
     }
 
+    pub fn get_user_reset(&self) -> Option<Reason> {
+        match self.inner {
+            Closed(Cause::Error(Error::Reset(_, reason, Initiator::User))) => Some(reason),
+            _ => None,
+        }
+    }
+
     pub fn is_scheduled_reset(&self) -> bool {
         matches!(self.inner, Closed(Cause::ScheduledLibraryReset(..)))
     }
@@ -412,8 +424,11 @@ impl State {
     }
 
     pub fn is_recv_end_stream(&self) -> bool {
-        // In either case END_STREAM has been received
-        matches!(self.inner, Closed(Cause::EndStream) | HalfClosedRemote(..))
+        // In each case END_STREAM has been received
+        match self.inner {
+            Closed(Cause::Error(_)) => self.reset_after_end,
+            _ => matches!(self.inner, Closed(Cause::EndStream) | HalfClosedRemote(..)),
+        }
     }
 
     pub fn is_closed(&self) -> bool {
@@ -434,6 +449,8 @@ impl State {
     pub fn ensure_recv_open(&self) -> Result<bool, proto::Error> {
         // TODO: Is this correct?
         match self.inner {
+            // A reset ending no more than the peer's request for the rest of ours.
+            Closed(Cause::Error(_)) if self.reset_after_end => Ok(false),
             Closed(Cause::Error(ref e)) => Err(e.clone()),
             Closed(Cause::ScheduledLibraryReset(reason)) => {
                 Err(proto::Error::library_go_away(reason))
@@ -464,7 +481,10 @@ impl State {
 
 impl Default for State {
     fn default() -> State {
-        State { inner: Inner::Idle }
+        State {
+            inner: Inner::Idle,
+            reset_after_end: false,
+        }
     }
 }
 

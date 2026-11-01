@@ -1,3 +1,4 @@
+use crate::ext::{BodyFrames, BodyLayout, HeaderBlockEncoding, HeadersFrame};
 use crate::{tracing, Reason};
 
 use super::*;
@@ -48,6 +49,10 @@ pub(super) struct Stream {
     /// TODO: Technically this could be greater than the window size...
     pub buffered_send_data: usize,
 
+    /// Whether the DATA frame being written has planned frames left (see
+    /// `frame::Data::plan_mut`), which go once it's reclaimed.
+    pub sending_planned: bool,
+
     /// Task tracking additional send capacity (i.e. window updates).
     send_task: Option<Waker>,
 
@@ -85,6 +90,17 @@ pub(super) struct Stream {
 
     pub in_flight_recv_data: WindowSize,
 
+    /// The padding received while the window grows only by relayed WINDOW_UPDATEs that the
+    /// relaying peer isn't sent, which a WINDOW_UPDATE of the connection's own grows it by.
+    pub unrelayed_padding: WindowSize,
+
+    /// The data taken, its frames' padding included, and the part of it taken while the
+    /// window grew only by relayed WINDOW_UPDATEs: what of that part the relaying peer wasn't
+    /// sent before its stream was reset (see `BodyFrames::relay_reset`) the connection's
+    /// window grows by here once the stream goes.
+    pub data_taken: u64,
+    pub mirrored_taken: u64,
+
     /// Next node in the linked list of streams waiting to send window updates.
     pub next_window_update: Option<store::Key>,
 
@@ -112,8 +128,55 @@ pub(super) struct Stream {
     /// The stream's pending push promises
     pub pending_push_promises: store::Queue<NextAccept>,
 
+    /// Whether the pushes promised on it are refused
+    pub refuse_pushes: bool,
+
+    /// The reason it is reset with should its handles be dropped before it ends or reset
+    /// it, in their own's stead (see `Control::cancel_with`)
+    pub cancel_reason: Option<Reason>,
+
+    /// Whether its receive window is the connection's own (see `ext::OwnWindow`)
+    pub own_window: bool,
+
+    /// How its body goes, when as another connection received one (see
+    /// `ext::SendBodyLayout`)
+    pub body_layout: Option<std::sync::Arc<dyn BodyLayout>>,
+
+    /// How many chunks carrying data its body went in so far, when `body_layout` lays it
+    /// out
+    pub body_chunks: u64,
+
+    /// The DATA frames `body_layout` told of that its body didn't reach yet
+    pub body_frames: std::collections::VecDeque<crate::ext::DataFrame>,
+
+    /// The flow-controlled octets of the DATA frames that went on it so far
+    pub data_sent: u64,
+
+    /// Called once nothing it queued is still to go (see `SendStream::on_sent`)
+    pub on_sent: Option<Box<dyn FnOnce() + std::marker::Send>>,
+
     /// Validate content-length headers
     pub content_length: ContentLength,
+
+    /// How the request's HEADERS frame was sent, when recording frames
+    pub sent_headers: Option<HeadersFrame>,
+
+    /// How the response's header block and body went, when recording frames
+    pub received: Option<(HeaderBlockEncoding, BodyFrames)>,
+
+    /// Whether a header list it received was over the size the connection takes
+    pub header_list_too_large: bool,
+
+    /// Whether to record how its response's header blocks and body went (see
+    /// [`Self::received`]), and a pushed request's header block
+    pub records_received: bool,
+
+    /// How many of the frames queued right after its HEADERS (see
+    /// [`FollowingFrame`](crate::ext::FollowingFrame)) are still to go out, right after it
+    pub following: usize,
+
+    /// The octets of DATA payload received on it (padding excluded)
+    pub data_received: u64,
 }
 
 /// State related to validating a stream's content-length
@@ -170,6 +233,7 @@ impl Stream {
             send_flow,
             requested_send_capacity: 0,
             buffered_send_data: 0,
+            sending_planned: false,
             send_task: None,
             pending_send: buffer::Deque::new(),
             is_pending_send_capacity: false,
@@ -184,6 +248,9 @@ impl Stream {
             is_pending_accept: false,
             recv_flow,
             in_flight_recv_data: 0,
+            unrelayed_padding: 0,
+            data_taken: 0,
+            mirrored_taken: 0,
             next_window_update: None,
             is_pending_window_update: false,
             reset_at: None,
@@ -193,7 +260,21 @@ impl Stream {
             recv_task: None,
             push_task: None,
             pending_push_promises: store::Queue::new(),
+            refuse_pushes: false,
+            cancel_reason: None,
+            own_window: false,
+            body_layout: None,
+            body_chunks: 0,
+            body_frames: std::collections::VecDeque::new(),
+            data_sent: 0,
+            on_sent: None,
             content_length: ContentLength::Omitted,
+            sent_headers: None,
+            received: None,
+            header_list_too_large: false,
+            records_received: false,
+            following: 0,
+            data_received: 0,
         }
     }
 
@@ -247,7 +328,9 @@ impl Stream {
             // queue to be rescheduled.
             //
             // Checking for additional buffered data lets us catch this case.
-            self.buffered_send_data == 0
+            self.buffered_send_data == 0 &&
+            // Nor may the empty frames planned after its data have to go yet.
+            !self.sending_planned
     }
 
     /// Returns true if the stream is no longer in use
@@ -332,6 +415,35 @@ impl Stream {
         self.send_capacity_inc = true;
         tracing::trace!("  notifying task");
         self.notify_send();
+    }
+
+    /// Counts `octets` of data as taken (see `Stream::data_taken`).
+    pub fn take_data(&mut self, octets: WindowSize) {
+        self.data_taken += u64::from(octets);
+        if self.recv_flow.is_mirror() {
+            self.mirrored_taken += u64::from(octets);
+        }
+    }
+
+    /// Tells its body's layout, if any, that the rest of its body doesn't go (see
+    /// `ext::BodyLayout::sent`).
+    pub fn end_layout(&self) {
+        if let Some(layout) = &self.body_layout {
+            layout.sent(self.data_sent);
+        }
+    }
+
+    /// Takes `on_sent`, if any, once nothing it queued is still to go: its frames taken by
+    /// the codec, or dropped.
+    pub fn take_sent(&mut self) -> Option<Box<dyn FnOnce() + std::marker::Send>> {
+        if self.pending_send.is_empty()
+            && self.buffered_send_data == 0
+            && !self.state.is_scheduled_reset()
+        {
+            self.on_sent.take()
+        } else {
+            None
+        }
     }
 
     /// Returns `Err` when the decrement cannot be completed due to overflow.
@@ -440,7 +552,9 @@ impl fmt::Debug for Stream {
                 !self.pending_push_promises.is_empty(),
                 &self.pending_push_promises,
             )
+            .h2_field_if("refuse_pushes", &self.refuse_pushes)
             .field("content_length", &self.content_length)
+            .h2_field_some("sent_headers", &self.sent_headers)
             .finish()
     }
 }

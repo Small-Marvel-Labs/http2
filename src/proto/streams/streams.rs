@@ -1,6 +1,10 @@
 use std::{
+    collections::VecDeque,
     fmt, io,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Weak,
+    },
     task::{Context, Poll, Waker},
 };
 
@@ -18,7 +22,12 @@ use super::{
 use crate::{
     client,
     codec::{Codec, SendError, UserError},
-    ext::Protocol,
+    ext::{
+        BodyLayout, DataFrame, ExtendedConnect, FollowingFrame, FrameLog, GiveBack,
+        HeaderBlockEncoding, HeaderOrder, HeadersFrame, HeadersFrameOptions, LoggedFrame,
+        NeverIndexedPseudo, OwnWindow, PrefaceFrame, Protocol, ReceivedPreface, ReceivedResponse,
+        RecordedStream, RefusePushes, ResponsePosition, SendBodyLayout,
+    },
     frame::{self, Frame, Reason},
     proto,
     proto::{peer, Error, Initiator, Open, Peer, WindowSize},
@@ -97,7 +106,178 @@ struct Inner {
 
     /// Priority of the headers stream
     priorities: Option<Priorities>,
+
+    /// Frames to send right ahead of the next request's HEADERS: the first request's
+    /// preface frames, and those a [`Control`] adds
+    preface_frames: Vec<PrefaceFrame>,
+
+    /// How many of the peer's SETTINGS to acknowledge right after those frames (see
+    /// [`Streams::defer_settings_ack`])
+    settings_acks: usize,
+
+    /// Frames to send on the live connection (see [`Control`]), in order
+    control: VecDeque<Queued>,
+
+    /// The requests, numbered as the connection requests were recorded on numbered them,
+    /// that won't be sent on this connection (see [`Control::release_request`]), newest last
+    released: VecDeque<u32>,
+
+    /// The requests, numbered so, held before they go out, which the frames following them
+    /// don't wait for, but those about their streams do (see [`Control::hold_request`]),
+    /// newest last
+    held: VecDeque<u32>,
+
+    /// The requests, numbered so, their clients reset before they went out here, each with
+    /// the reset's code (see [`Control::cancel_with`]), newest last
+    cancels: VecDeque<(u32, Reason)>,
+
+    /// The requests, numbered so, on their way to this connection and not sent here yet,
+    /// each with its [`ExpectedRequest`]'s token (see [`Control::expect_request`])
+    expected: Vec<(u64, u32)>,
+
+    /// The streams of requests that went out whole their clients reset since, to reset so
+    /// (see [`Control::cancel_with`])
+    resets: Vec<StreamId>,
+
+    /// Whether a GOAWAY a [`Control`] queued went out: the connection's close sends none of
+    /// its own then
+    went_away: bool,
+
+    /// Whether closing is left to the connection's caller (see
+    /// [`Control::leave_close_to_caller`])
+    leaves_close: bool,
+
+    /// Whether the streams dropped end with the connection rather than being reset (see
+    /// [`Control::end_streams_with_connection`])
+    ends_streams: bool,
+
+    /// Called with each GOAWAY the peer sends (see [`Control::on_go_away`])
+    go_away_hook: Option<GoAwayHook>,
+
+    /// Called on the connection error it detects (see [`Control::on_connection_error`])
+    error_hook: Option<ErrorHook>,
+
+    /// Whether frames a [`Control`] queued were buffered since the codec was last flushed
+    control_unflushed: bool,
+
+    /// The tasks waiting for the frames a [`Control`] queued to go out (see [`Control::sent`])
+    sent_tasks: Vec<Waker>,
+
+    /// The tasks waiting for those frames to leave room for more (see [`Control::poll_room`])
+    room_tasks: Vec<Waker>,
+
+    /// Whether the connection ended, or failed: it sends nothing more
+    ended: bool,
+
+    /// The error code of the peer's GOAWAY, once it sent one with an error code: it then
+    /// takes nothing more sent (RFC 9113 §6.8), the connection closing
+    go_away_error: Option<Reason>,
+
+    /// Logs the frames sent, when recording them
+    frame_log: Option<FrameLog>,
+
+    /// Logs the frames received, when recording them
+    received_frame_log: Option<FrameLog>,
+
+    /// The streams opened for requests carrying their recorded stream id (see
+    /// [`HeadersFrameOptions::recorded_stream_id`]), by that id, newest last
+    recorded_streams: VecDeque<(u32, StreamId)>,
+
+    /// Whether requests open their streams on their recorded stream ids (see
+    /// [`HeadersFrameOptions::first_recorded_stream_id`]): decided by the first request,
+    /// and no longer once one can't
+    recorded_numbering: Option<bool>,
+
+    /// The stream of the first request on the connection the requests were recorded on
+    /// (see [`HeadersFrameOptions::first_recorded_stream_id`]), once a request carried it
+    first_recorded: Option<u32>,
+
+    /// Where the frames the peer sends past its connection preface go, once relayed (see
+    /// [`Control::relay_received`])
+    relay: Option<Relay>,
+
+    /// The payloads of the PINGs sent for a relaying caller (a [`Control`]'s, or a
+    /// request's preface frames') awaiting the peer's acknowledgements, oldest first
+    relayed_pings: VecDeque<[u8; 8]>,
+
+    /// How many of those PINGs no longer have their payloads there (see [`RELAYED_PINGS`])
+    /// without their acknowledgements having come
+    unrecorded_pings: usize,
+
+    /// The peer's acknowledgements of the SETTINGS and PINGs sent for a relaying caller
+    /// received before it relayed (see [`Control::relay_received`]), oldest first: it gets
+    /// them first
+    unrelayed_acks: VecDeque<LoggedFrame>,
+
+    /// The peer's SETTINGS relayed (see [`Control::relay_received`]) awaiting the relayed
+    /// peer's acknowledgements, oldest first: each applies as its acknowledgement goes out
+    relayed_settings: VecDeque<frame::Settings>,
+
+    /// The octets of the payloads of `relayed_settings`
+    relayed_settings_octets: usize,
+
+    /// The payloads of the peer's PINGs relayed awaiting the relayed peer's
+    /// acknowledgements, oldest first
+    relayed_peer_pings: VecDeque<[u8; 8]>,
+
+    /// The octets of the payloads of the frames queued in `control`
+    control_octets: usize,
 }
+
+/// Hands the peer's frames past its connection preface to a caller relaying them.
+#[derive(Debug)]
+struct Relay {
+    frames: Arc<Mutex<RelayedQueue>>,
+    preface: ReceivedPreface,
+}
+
+/// The frames received for a caller relaying them (see [`Control::relay_received`]).
+#[derive(Debug, Default)]
+struct RelayedQueue {
+    frames: VecDeque<LoggedFrame>,
+    /// The octets of the payloads of the SETTINGS and unknown frames among them.
+    octets: usize,
+    /// Whether no more come: the connection ended.
+    ended: bool,
+    /// The caller's task waiting for them.
+    receiver: Option<Waker>,
+    /// The connection's task waiting for the caller to catch up (see
+    /// [`Streams::poll_relay_room`]).
+    reader: Option<Waker>,
+}
+
+/// The frames a [`Control::relay_received`] caller relays, as they come. Once dropped, the
+/// connection relays none any longer, and acknowledges itself the SETTINGS and PINGs
+/// relayed that the relayed peer didn't.
+pub(crate) struct RelayedFrames {
+    frames: Arc<Mutex<RelayedQueue>>,
+    inner: Arc<Mutex<Inner>>,
+}
+
+/// The PRIORITY_UPDATE frame type (RFC 9218).
+const PRIORITY_UPDATE: u8 = 0x10;
+
+/// How many PINGs sent for a relaying caller have their payloads kept awaiting
+/// acknowledgements at most: past them the oldest's goes, and while any went, an
+/// acknowledgement of none kept, nor of the connection's own, goes to the caller.
+const RELAYED_PINGS: usize = 1024;
+
+/// How many frames received await the caller relaying them, or relayed SETTINGS the
+/// relayed peer's acknowledgements, at most, and the octets of the payloads of the
+/// SETTINGS and unknown frames among either: past these the connection reads no more of
+/// the peer's frames until the caller catches up (see [`Streams::poll_relay_room`]).
+const RELAYED_FRAMES: usize = 1024;
+const RELAYED_OCTETS: usize = 1 << 20;
+
+/// How many frames a [`Control`] queued may await their turn, and the octets of their
+/// payloads, before it has no room for more (see [`Control::poll_room`]).
+const CONTROL_FRAMES: usize = 4096;
+const CONTROL_OCTETS: usize = 1 << 20;
+
+/// How many of the streams opened for requests carrying their recorded stream id are
+/// kept, to renumber the dependencies of the requests after them: those still open are
+/// kept past it.
+const RECORDED_STREAMS: usize = 256;
 
 #[derive(Debug)]
 struct Actions {
@@ -186,6 +366,34 @@ where
         me.actions.recv.send_pending_refusal(cx, dst)
     }
 
+    /// Writes the frames of the caller's choosing whose turn came (see [`Control`]).
+    pub fn poll_control<T>(
+        &mut self,
+        cx: &mut Context,
+        dst: &mut Codec<T, Prioritized<B>>,
+    ) -> Poll<Result<(), Error>>
+    where
+        T: AsyncWrite + Unpin,
+    {
+        let mut me = self.inner.lock();
+        let mut send_buffer = self.send_buffer.inner.lock();
+        me.poll_control(&mut send_buffer, cx, dst)
+    }
+
+    /// A handle sending frames on this connection while it lives (see [`Control`]).
+    pub fn control(&self) -> Control {
+        Control {
+            inner: Arc::clone(&self.inner),
+            after: 0,
+        }
+    }
+
+    /// Ready once the data received and not yet released leaves room for more: the
+    /// connection reads no more frames meanwhile.
+    pub fn poll_buffered_room(&mut self, cx: &Context) -> Poll<()> {
+        self.inner.lock().actions.recv.poll_buffered_room(cx)
+    }
+
     pub fn clear_expired_reset_streams(&mut self) {
         let mut me = self.inner.lock();
         let me = &mut *me;
@@ -198,12 +406,24 @@ where
         &mut self,
         cx: &mut Context,
         dst: &mut Codec<T, Prioritized<B>>,
-    ) -> Poll<io::Result<()>>
+    ) -> Poll<Result<(), Error>>
     where
         T: AsyncWrite + Unpin,
     {
         let mut me = self.inner.lock();
         me.poll_complete(&self.send_buffer, cx, dst)
+    }
+
+    /// Whether to acknowledge the peer's SETTINGS just received after the frames waiting
+    /// for the next request (see [`Inner::preface_frames`]), right ahead of its HEADERS, as
+    /// a client whose preface they are does, rather than now.
+    pub fn defer_settings_ack(&mut self) -> bool {
+        let mut me = self.inner.lock();
+        if me.preface_frames.is_empty() {
+            return false;
+        }
+        me.settings_acks += 1;
+        true
     }
 
     pub fn apply_remote_settings(
@@ -245,7 +465,19 @@ where
 
         use super::stream::ContentLength;
 
-        let protocol = request.extensions_mut().remove::<Protocol>();
+        let mut protocol = request.extensions_mut().remove::<Protocol>();
+        if let Some(ExtendedConnect(extended)) = request.extensions_mut().remove() {
+            *request.method_mut() = Method::CONNECT;
+            protocol = Some(extended);
+        }
+        let order = request.extensions_mut().remove::<HeaderOrder>();
+        let never_indexed = request.extensions_mut().remove::<NeverIndexedPseudo>();
+        let encoding = request.extensions_mut().remove::<HeaderBlockEncoding>();
+        let body_layout = request.extensions_mut().remove::<SendBodyLayout>();
+        let refuse_pushes = request.extensions_mut().remove::<RefusePushes>().is_some();
+        let own_window = request.extensions_mut().remove::<OwnWindow>().is_some();
+        let headers_frame = request.extensions_mut().remove::<HeadersFrameOptions>();
+        let recorded_stream = request.extensions_mut().remove::<RecordedStream>();
 
         // Clear before taking lock, incase extensions contain a StreamRef.
         request.extensions_mut().clear();
@@ -262,7 +494,7 @@ where
         let send_buffer = &mut *send_buffer;
 
         me.actions.ensure_no_conn_error()?;
-        me.actions.send.ensure_next_stream_id()?;
+        let next = me.actions.send.ensure_next_stream_id()?;
 
         // The `pending` argument is provided by the `Client`, and holds
         // a store `Key` of a `Stream` that may have been not been opened
@@ -281,13 +513,53 @@ where
             return Err(UserError::UnexpectedFrameType.into());
         }
 
-        let stream_id = me.actions.send.open()?;
+        let recorded = headers_frame
+            .as_ref()
+            .and_then(|frame| frame.recorded_stream_id)
+            .or(recorded_stream.map(|RecordedStream(id)| id));
+        let first_recorded = headers_frame
+            .as_ref()
+            .and_then(|frame| frame.first_recorded_stream_id);
+        let numbered = *me
+            .recorded_numbering
+            .get_or_insert(recorded.is_some() && recorded == first_recorded);
+        me.first_recorded = me.first_recorded.or(first_recorded);
+        let stream_id = match recorded.map(StreamId::from) {
+            // The streams in between go unused, as on the recorded connection.
+            Some(id)
+                if numbered
+                    && id >= next
+                    && id.is_server_initiated() == next.is_server_initiated() =>
+            {
+                me.actions.send.maybe_reset_next_stream_id(id);
+                id
+            }
+            _ => {
+                me.recorded_numbering = Some(false);
+                me.actions.send.open()?
+            }
+        };
 
         let mut stream = Stream::new(
             stream_id,
             me.actions.send.init_window_sz(),
             me.actions.recv.init_window_sz(),
         );
+        stream
+            .recv_flow
+            .set_threshold(me.actions.recv.stream_threshold());
+        stream.refuse_pushes = refuse_pushes;
+        stream.body_layout = body_layout.map(|layout| layout.0);
+        if own_window {
+            stream.own_window = true;
+            // Past its initial window, it grows to no more than this.
+            const OWN_WINDOW: WindowSize = 1 << 20;
+            let excess = me.actions.recv.init_window_sz().saturating_sub(OWN_WINDOW);
+            if excess > 0 {
+                let _res = stream.recv_flow.claim_capacity(excess);
+                debug_assert!(_res.is_ok());
+            }
+        }
 
         if *request.method() == Method::HEAD {
             stream.content_length = ContentLength::Head;
@@ -306,17 +578,215 @@ where
         }
 
         // Convert the message
-        let headers = client::Peer::convert_send_message(
+        let renumber = |me: &Inner, priority: frame::Priority| match recorded {
+            Some(recorded) => me.renumber_priority(priority, recorded, stream_id),
+            None => Some(priority),
+        };
+        let (pseudo_order, stream_dependency, leading, following) = match headers_frame {
+            Some(frame) => (
+                frame
+                    .pseudo_order
+                    .or_else(|| me.headers_pseudo_order.clone()),
+                frame.priority.map(|priority| match recorded {
+                    Some(recorded) => renumbered_dependency(
+                        priority,
+                        me.renumber(priority.dependency_id().into(), recorded, stream_id),
+                        stream_id,
+                    ),
+                    None => priority,
+                }),
+                frame.leading,
+                frame.following,
+            ),
+            None => (
+                me.headers_pseudo_order.clone(),
+                me.headers_stream_dependency,
+                Vec::new(),
+                Vec::new(),
+            ),
+        };
+        let mut headers = client::Peer::convert_send_message(
             stream_id,
             request,
             protocol,
+            order,
             end_of_stream,
-            me.headers_pseudo_order.clone(),
-            me.headers_stream_dependency,
+            pseudo_order,
+            stream_dependency,
         )?;
+        if let Some(NeverIndexedPseudo(never_indexed)) = never_indexed {
+            headers.set_never_indexed(never_indexed);
+        }
+        if let Some(encoding) = encoding {
+            headers.set_encoding(encoding);
+        }
+        Send::check_headers(headers.fields())?;
+
+        let following: Vec<FollowingFrame> = following
+            .into_iter()
+            .filter_map(|frame| {
+                Some(match frame {
+                    FollowingFrame::Priority(priority) => {
+                        FollowingFrame::Priority(renumber(&me, priority)?)
+                    }
+                    FollowingFrame::Unknown {
+                        kind: PRIORITY_UPDATE,
+                        flags,
+                        on_stream: false,
+                        payload,
+                    } => FollowingFrame::Unknown {
+                        kind: PRIORITY_UPDATE,
+                        flags,
+                        on_stream: false,
+                        payload: match recorded {
+                            Some(recorded) => {
+                                me.renumber_priority_update(payload, recorded, stream_id)?
+                            }
+                            None => payload,
+                        },
+                    },
+                    frame => frame,
+                })
+            })
+            .collect();
+        // Its own window's grants are for the data sent here, not the caller's (see
+        // `OwnWindow`).
+        let following = following
+            .into_iter()
+            .filter(|frame| !(own_window && matches!(frame, FollowingFrame::WindowUpdate(_))))
+            .map(|frame| match frame {
+                FollowingFrame::WindowUpdate(increment) => {
+                    stream
+                        .recv_flow
+                        .inc_recv_window(increment)
+                        .map_err(|_| UserError::InvalidWindowUpdate)?;
+                    Ok(frame::WindowUpdate::new(stream_id, increment).into())
+                }
+                FollowingFrame::Priority(priority) => Ok(priority.into()),
+                FollowingFrame::Unknown {
+                    kind,
+                    flags,
+                    on_stream,
+                    payload,
+                } => {
+                    if payload.len() > frame::MAX_MAX_FRAME_SIZE as usize {
+                        return Err(UserError::PayloadTooBig);
+                    }
+                    let stream_id = if on_stream { stream_id.into() } else { 0 };
+                    Ok(frame::Unknown::new(kind, flags, stream_id, payload).into())
+                }
+            })
+            .collect::<Result<Vec<Frame<B>>, UserError>>()?;
+
+        // The next request carries the frames waiting for it (the first request, the
+        // preface frames), numbered as it was recorded. Nothing is taken from the
+        // connection before all that can fail did not, so a request failing loses none of
+        // those frames.
+        let mut leading_frames = Vec::new();
+        let mut window_increments = Vec::new();
+        for frame in &me.preface_frames {
+            leading_frames.push(match frame.clone() {
+                PrefaceFrame::WindowUpdate(increment) => {
+                    window_increments.push(increment);
+                    frame::Leading::WindowUpdate(frame::WindowUpdate::new(
+                        StreamId::ZERO,
+                        increment,
+                    ))
+                }
+                PrefaceFrame::Priority(priority) => match renumber(&me, priority) {
+                    Some(priority) => frame::Leading::Priority(priority),
+                    None => continue,
+                },
+                // A preface's SETTINGS and PINGs are the connection's own: a relaying
+                // caller's peer acknowledged those it sent before its first request.
+                PrefaceFrame::Settings(params) => {
+                    let mut settings = frame::Settings::default();
+                    settings.set_wire(params);
+                    settings.set_own();
+                    frame::Leading::Settings(settings)
+                }
+                PrefaceFrame::Ping(payload) => frame::Leading::Ping(frame::Ping::new(payload)),
+                PrefaceFrame::Unknown(f) => {
+                    if f.payload.len() > frame::MAX_MAX_FRAME_SIZE as usize {
+                        return Err(UserError::PayloadTooBig.into());
+                    }
+                    frame::Leading::Unknown(frame::Unknown::new(
+                        f.kind,
+                        f.flags,
+                        f.stream_id,
+                        f.payload,
+                    ))
+                }
+            });
+        }
+        me.actions.recv.inc_connection_window(window_increments)?;
+        me.preface_frames.clear();
+        for _ in 0..std::mem::take(&mut me.settings_acks) {
+            leading_frames.push(frame::Leading::Settings(frame::Settings::ack()));
+        }
+        if let Some(recorded) = recorded {
+            // Only released streams' entries go, oldest first: an open one's frames need its,
+            // and a closed one's body yet to be taken its mirroring (see
+            // `Control::mirror_stream_window`).
+            let mut excess = (me.recorded_streams.len() + 1).saturating_sub(RECORDED_STREAMS);
+            let store = &me.store;
+            me.recorded_streams.retain(|(_, opened)| {
+                let evicted = excess > 0 && !store.holds(opened);
+                excess -= usize::from(evicted);
+                !evicted
+            });
+            me.recorded_streams.push_back((recorded, stream_id));
+            if let Some(at) = me
+                .expected
+                .iter()
+                .position(|(_, expected)| *expected == recorded)
+            {
+                me.expected.swap_remove(at);
+            }
+            // The frames queued ahead of it (see `Control`) go out right before its HEADERS,
+            // but those about a held request's stream, which wait for it; an acknowledgement
+            // of the peer's relayed SETTINGS applies them as it goes (see `poll_control`).
+            let mut at = 0;
+            while let Some(queued) = me.control.get(at).filter(|queued| queued.after < recorded) {
+                if me.awaits_held(&queued.frame, recorded) {
+                    at += 1;
+                    continue;
+                }
+                let queued = me.control.remove(at).expect("a frame is queued");
+                me.control_octets -= queued.frame.octets();
+                let frame = match queued.frame {
+                    ControlFrame::SettingsAck => match me.pop_relayed_settings() {
+                        Some(settings) => Some(frame::Leading::RelayedAck(settings)),
+                        None => me.control_frame(ControlFrame::SettingsAck),
+                    },
+                    frame => me.control_frame(frame),
+                };
+                leading_frames.extend(frame);
+                me.control_unflushed = true;
+            }
+        }
+        leading_frames.extend(
+            leading
+                .into_iter()
+                .filter_map(|priority| renumber(&me, priority).map(frame::Leading::Priority)),
+        );
+
+        if let Some(log) = &me.frame_log {
+            stream.sent_headers = Some(HeadersFrame {
+                stream_id: stream_id.into(),
+                priority: headers.stream_dep().map(StreamDependency::to_ext),
+                pseudo_order: headers.encoded_pseudo_order(),
+                connection: log.clone(),
+                received: me.received_frame_log.clone().unwrap_or_else(|| log.clone()),
+            });
+            stream.records_received = true;
+        }
 
         let mut stream = me.store.insert(stream.id, stream);
 
+        // Leading frames go out encoded with the HEADERS, so nothing comes between, and a
+        // second request queued before the connection runs still opens after the first.
+        headers.set_leading(leading_frames);
         let sent = me.actions.send.send_priority_and_headers(
             me.priorities.clone(),
             headers,
@@ -334,6 +804,11 @@ where
             return Err(err.into());
         }
 
+        stream.following = following.len();
+        me.actions
+            .send
+            .queue_frames(following, send_buffer, &mut stream, &mut me.actions.task);
+
         // Given that the stream has been initialized, it should not be in the
         // closed state.
         debug_assert!(!stream.state.is_closed());
@@ -343,9 +818,31 @@ where
         me.refs += 1;
 
         let is_full = me.counts.next_send_stream_will_reach_capacity();
+        let opaque = OpaqueStreamRef::new(self.inner.clone(), &mut stream);
+        // Its client's reset, which came first, follows its HEADERS at once when it has no
+        // body, else its body's end (see `StreamRef::send_reset`).
+        if let Some(at) = recorded.and_then(|recorded| {
+            me.cancels
+                .iter()
+                .position(|(cancelled, _)| *cancelled == recorded)
+        }) {
+            let (_, reason) = me.cancels.remove(at).expect("a reset is pending");
+            stream.cancel_reason = Some(reason);
+            if end_of_stream {
+                if let Err(crate::proto::error::GoAway { .. }) = me.actions.send_reset(
+                    stream,
+                    reason,
+                    Initiator::User,
+                    &mut me.counts,
+                    send_buffer,
+                ) {
+                    unreachable!("Initiator::User should not error sending reset");
+                }
+            }
+        }
         Ok((
             StreamRef {
-                opaque: OpaqueStreamRef::new(self.inner.clone(), &mut stream),
+                opaque,
                 send_buffer: self.send_buffer.clone(),
             },
             is_full,
@@ -408,13 +905,92 @@ impl<B> DynStreams<'_, B> {
         me.recv_go_away(self.send_buffer, frame)
     }
 
+    /// Tells the caller of the connection error the connection detected (see
+    /// [`Control::on_connection_error`]).
+    pub fn connection_error(&mut self, reason: Reason) {
+        let hook = self.inner.lock().error_hook.take();
+        if let Some(ErrorHook(hook)) = hook {
+            hook(reason);
+        }
+    }
+
     pub fn last_processed_id(&self) -> StreamId {
         self.inner.lock().actions.recv.last_processed_id()
+    }
+
+    /// Whether the connection's close sends no GOAWAY of its own: a GOAWAY a [`Control`]
+    /// queued went out, or closing is left to its caller.
+    pub fn closes_without_go_away(&self) -> bool {
+        let me = self.inner.lock();
+        me.went_away || me.leaves_close
     }
 
     pub fn recv_window_update(&mut self, frame: frame::WindowUpdate) -> Result<(), Error> {
         let mut me = self.inner.lock();
         me.recv_window_update(self.send_buffer, frame)
+    }
+
+    /// Hands `frame`, just received, to the caller relaying the frames past the peer's
+    /// connection preface (see [`Control::relay_received`]), if there is one and the
+    /// preface is complete; whether it did.
+    pub fn relay(&mut self, frame: LoggedFrame) -> bool {
+        self.inner.lock().relay(frame)
+    }
+
+    /// Hands the peer's acknowledgement of a PING carrying `payload` sent for a relaying
+    /// caller (see [`Control::relay_received`]) to that caller; whether it was one, rather
+    /// than of the connection's own, which `own` tells awaits one.
+    pub fn relay_ping_ack(&mut self, payload: [u8; 8], own: bool) -> bool {
+        let mut me = self.inner.lock();
+        match me.relayed_pings.iter().position(|sent| *sent == payload) {
+            Some(at) => {
+                me.relayed_pings.remove(at);
+            }
+            None if me.unrecorded_pings > 0 && !own => {
+                me.unrecorded_pings -= 1;
+            }
+            None => return false,
+        }
+        me.relay_ack(LoggedFrame::Ping { ack: true, payload });
+        true
+    }
+
+    /// Hands the peer's acknowledgement of a SETTINGS frame sent for a relaying caller
+    /// (see [`Control::relay_received`]) to that caller.
+    pub fn relay_settings_ack(&mut self) {
+        self.inner.lock().relay_ack(LoggedFrame::Settings {
+            ack: true,
+            params: Vec::new(),
+        });
+    }
+
+    /// Keeps `settings`, the peer's relayed SETTINGS frame just received, to apply as the
+    /// relayed peer's acknowledgement of it goes out (see [`Control::send_settings_ack`]).
+    pub fn await_relayed_ack(&mut self, settings: frame::Settings) {
+        let mut me = self.inner.lock();
+        me.relayed_settings_octets += settings.payload_len();
+        me.relayed_settings.push_back(settings);
+    }
+
+    /// Pending, `cx` woken once it catches up, while the caller relaying the peer's frames
+    /// (see [`Control::relay_received`]) lags behind them: while as many as it may hold
+    /// await it, or as many relayed SETTINGS or PINGs await the relayed peer's
+    /// acknowledgements. The connection reads no more of the peer's frames meanwhile.
+    pub fn poll_relay_room(&mut self, cx: &mut Context) -> Poll<()> {
+        let me = self.inner.lock();
+        let Some(relay) = &me.relay else {
+            return Poll::Ready(());
+        };
+        let mut queue = relay.frames.lock();
+        if queue.has_room()
+            && me.relayed_settings.len() < RELAYED_FRAMES
+            && me.relayed_settings_octets < RELAYED_OCTETS
+            && me.relayed_peer_pings.len() < RELAYED_FRAMES
+        {
+            return Poll::Ready(());
+        }
+        queue.reader = Some(cx.waker().clone());
+        Poll::Pending
     }
 
     pub fn recv_push_promise(&mut self, frame: frame::PushPromise) -> Result<(), Error> {
@@ -442,7 +1018,1090 @@ impl<B> DynStreams<'_, B> {
     }
 }
 
+/// Sends frames of the caller's choosing on a live connection: queues them for the
+/// connection's task, which sends them when their turn comes (see [`Queued`]).
+#[derive(Clone)]
+pub(crate) struct Control {
+    inner: Arc<Mutex<Inner>>,
+    /// The request the frames it queues follow (see [`Queued::after`]).
+    after: u32,
+}
+
+/// A frame a [`Control`] queued.
+#[derive(Debug)]
+pub(crate) struct Queued {
+    /// The request, numbered as the connection requests were recorded on numbered it (see
+    /// [`HeadersFrameOptions::recorded_stream_id`]), the frame follows, 0 for none: it goes
+    /// out once that request's HEADERS did, or once that request won't be sent here, and
+    /// right ahead of the HEADERS of a request recorded after it that is sent first.
+    after: u32,
+    frame: ControlFrame,
+}
+
+/// Called with the last stream, numbered as the connection requests were recorded on
+/// numbered it, the error code and the debug data of each GOAWAY the peer sends, the
+/// requests sent here it leaves unprocessed, and where it came in the responses to those
+/// up to its last stream, as recorded.
+#[derive(Clone)]
+struct GoAwayHook(
+    Arc<dyn Fn(u32, Reason, Bytes, &[u32], &[(u32, ResponsePosition)]) + std::marker::Send + Sync>,
+);
+
+impl fmt::Debug for GoAwayHook {
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt.pad("GoAwayHook(..)")
+    }
+}
+
+/// Called with the error code of the GOAWAY the connection sends on the connection error it
+/// detects.
+struct ErrorHook(Box<dyn FnOnce(Reason) + std::marker::Send>);
+
+impl fmt::Debug for ErrorHook {
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt.pad("ErrorHook(..)")
+    }
+}
+
+/// A frame queued by a [`Control`], its streams numbered as the connection requests were
+/// recorded on numbered them.
+#[derive(Debug)]
+pub(crate) enum ControlFrame {
+    Settings(frame::Settings),
+    /// The acknowledgement of a relayed SETTINGS frame (see [`Control::relay_received`]).
+    SettingsAck,
+    Ping([u8; 8]),
+    /// The acknowledgement of a relayed PING carrying this payload.
+    Pong([u8; 8]),
+    /// A frame of a type HTTP/2 doesn't define: its type, flags, stream and payload.
+    Unknown(u8, u8, u32, Bytes),
+    Priority(frame::Priority),
+    /// A PRIORITY_UPDATE frame's prioritized stream and priority field value.
+    PriorityUpdate(u32, Bytes),
+    /// A WINDOW_UPDATE frame's stream (0 for the connection) and increment.
+    WindowUpdate(u32, WindowSize),
+    /// A GOAWAY frame's last stream id, error code and debug data.
+    GoAway(u32, Reason, Bytes),
+}
+
+impl ControlFrame {
+    /// The octets of its payload.
+    fn octets(&self) -> usize {
+        match self {
+            ControlFrame::Settings(frame) => frame.payload_len(),
+            ControlFrame::Unknown(.., payload)
+            | ControlFrame::PriorityUpdate(_, payload)
+            | ControlFrame::GoAway(.., payload) => payload.len(),
+            _ => 0,
+        }
+    }
+}
+
+impl Relay {
+    /// Hands `frame` to the caller.
+    fn push(&self, frame: LoggedFrame) {
+        let mut queue = self.frames.lock();
+        queue.octets += relayed_octets(&frame);
+        queue.frames.push_back(frame);
+        if let Some(receiver) = queue.receiver.take() {
+            receiver.wake();
+        }
+    }
+
+    /// Tells the caller no more frames come.
+    fn end(&self) {
+        let mut queue = self.frames.lock();
+        queue.ended = true;
+        if let Some(receiver) = queue.receiver.take() {
+            receiver.wake();
+        }
+    }
+
+    /// Wakes the connection's task should it wait for the caller to catch up.
+    fn wake_reader(&self) {
+        if let Some(reader) = self.frames.lock().reader.take() {
+            reader.wake();
+        }
+    }
+}
+
+/// The octets of `frame`'s payload that a relaying caller's budget counts: a SETTINGS
+/// frame's or an unknown frame's.
+fn relayed_octets(frame: &LoggedFrame) -> usize {
+    match frame {
+        LoggedFrame::Settings { params, .. } => params.len() * 6,
+        LoggedFrame::Unknown { payload, .. } => payload.len(),
+        _ => 0,
+    }
+}
+
+impl RelayedQueue {
+    /// Whether it holds fewer frames than it may.
+    fn has_room(&self) -> bool {
+        self.frames.len() < RELAYED_FRAMES && self.octets < RELAYED_OCTETS
+    }
+}
+
+impl RelayedFrames {
+    /// The next frame, in the order received; `None` once the connection ended.
+    pub(crate) fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<LoggedFrame>> {
+        let mut queue = self.frames.lock();
+        let Some(frame) = queue.frames.pop_front() else {
+            if queue.ended {
+                return Poll::Ready(None);
+            }
+            queue.receiver = Some(cx.waker().clone());
+            return Poll::Pending;
+        };
+        queue.octets -= relayed_octets(&frame);
+        if queue.has_room() {
+            if let Some(reader) = queue.reader.take() {
+                reader.wake();
+            }
+        }
+        Poll::Ready(Some(frame))
+    }
+}
+
+/// A request on its way to a connection (see [`Control::expect_request`]), which it no
+/// longer waits for once this is dropped.
+pub(crate) struct ExpectedRequest {
+    inner: Weak<Mutex<Inner>>,
+    token: u64,
+}
+
+impl fmt::Debug for ExpectedRequest {
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt.debug_struct("ExpectedRequest").finish_non_exhaustive()
+    }
+}
+
+impl Drop for ExpectedRequest {
+    fn drop(&mut self) {
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        let mut me = inner.lock();
+        let Some(at) = me
+            .expected
+            .iter()
+            .position(|(token, _)| *token == self.token)
+        else {
+            return;
+        };
+        me.expected.swap_remove(at);
+        if let Some(task) = me.actions.task.take() {
+            task.wake();
+        }
+    }
+}
+
+impl fmt::Debug for RelayedFrames {
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt.debug_struct("RelayedFrames").finish_non_exhaustive()
+    }
+}
+
+impl Drop for RelayedFrames {
+    fn drop(&mut self) {
+        let mut me = self.inner.lock();
+        if me
+            .relay
+            .as_ref()
+            .map_or(false, |relay| Arc::ptr_eq(&relay.frames, &self.frames))
+        {
+            me.end_relay();
+        }
+    }
+}
+
+impl fmt::Debug for Control {
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt.debug_struct("Control")
+            .field("after", &self.after)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Control {
+    /// A handle whose frames follow the request recorded as `recorded` (see [`Queued`]).
+    pub(crate) fn after_request(&self, recorded: u32) -> Self {
+        Control {
+            inner: Arc::clone(&self.inner),
+            after: recorded,
+        }
+    }
+
+    /// Queues a SETTINGS frame, whatever SETTINGS sent before await acknowledgement.
+    pub(crate) fn send_settings(&self, frame: frame::Settings) {
+        self.queue(ControlFrame::Settings(frame));
+    }
+
+    /// Queues a PING carrying `payload`.
+    pub(crate) fn send_ping(&self, payload: [u8; 8]) {
+        self.queue(ControlFrame::Ping(payload));
+    }
+
+    /// Queues the acknowledgement of the earliest relayed SETTINGS frame not yet
+    /// acknowledged (see [`Self::relay_received`]).
+    pub(crate) fn send_settings_ack(&self) {
+        self.queue(ControlFrame::SettingsAck);
+    }
+
+    /// Queues the acknowledgement of a relayed PING carrying `payload`.
+    pub(crate) fn send_ping_ack(&self, payload: [u8; 8]) {
+        let mut me = self.inner.lock();
+        if let Some(at) = me
+            .relayed_peer_pings
+            .iter()
+            .position(|sent| *sent == payload)
+        {
+            me.relayed_peer_pings.remove(at);
+            if let Some(relay) = &me.relay {
+                relay.wake_reader();
+            }
+        }
+        drop(me);
+        self.queue(ControlFrame::Pong(payload));
+    }
+
+    /// Queues a frame of a type HTTP/2 doesn't define, its stream renumbered as
+    /// [`Inner::recorded_stream`] does when it goes out; none for a stream of a request not
+    /// sent here.
+    pub(crate) fn send_unknown(&self, kind: u8, flags: u8, stream_id: u32, payload: Bytes) {
+        self.queue(ControlFrame::Unknown(kind, flags, stream_id, payload));
+    }
+
+    /// Makes the request recorded as `recorded`, if sent here, reset with `reason` rather
+    /// than its own should its handles be dropped before it ends or reset it, at once if it
+    /// went out whole, else once it does (see `StreamRef::send_data`); if sent here later,
+    /// reset so as it goes out when it has no body (see [`Self::send_request`]).
+    pub(crate) fn cancel_with(&self, recorded: u32, reason: Reason) {
+        let mut me = self.inner.lock();
+        let Some(id) = me.opened_stream(recorded) else {
+            if me.cancels.len() == RECORDED_STREAMS {
+                me.cancels.pop_front();
+            }
+            me.cancels.push_back((recorded, reason));
+            return;
+        };
+        let me = &mut *me;
+        if let Some(mut stream) = me.store.find_mut(&id) {
+            stream.cancel_reason = Some(reason);
+            // Its body, which would end with the reset, ended already, or its handles,
+            // dropped, leave it to end with the connection.
+            if (stream.state.is_send_closed() || (me.ends_streams && stream.ref_count == 0))
+                && !stream.state.is_closed()
+            {
+                me.resets.push(id);
+                if let Some(task) = me.actions.task.take() {
+                    task.wake();
+                }
+            }
+        }
+    }
+
+    /// Hands the frames the peer sends past its connection `preface` from now on to the
+    /// caller (see [`Inner::relay`]), which relays their acknowledgements.
+    pub(crate) fn relay_received(&self, preface: ReceivedPreface) -> RelayedFrames {
+        let mut me = self.inner.lock();
+        // The caller relaying so far relays no more, as though it dropped its frames.
+        if me.relay.is_some() {
+            me.end_relay();
+        }
+        let frames = Arc::new(Mutex::new(RelayedQueue {
+            frames: std::mem::take(&mut me.unrelayed_acks),
+            ended: me.actions.conn_error.is_some(),
+            ..RelayedQueue::default()
+        }));
+        preface.relayed();
+        me.relay = Some(Relay {
+            frames: Arc::clone(&frames),
+            preface,
+        });
+        RelayedFrames {
+            frames,
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
+    /// Ready once the frames it queued (see [`Queued`]) leave room for more, fewer and
+    /// smaller than it lets wait their turn, or the connection sends nothing more (see
+    /// [`Inner::finished`]); a peer's graceful GOAWAY, after which the requests up to its
+    /// last stream go on, leaves the room as it was.
+    pub(crate) fn poll_room(&self, cx: &mut Context) -> Poll<()> {
+        let mut me = self.inner.lock();
+        if !me.backlogged() || me.finished() {
+            return Poll::Ready(());
+        }
+        if !me.room_tasks.iter().any(|task| task.will_wake(cx.waker())) {
+            me.room_tasks.push(cx.waker().clone());
+        }
+        Poll::Pending
+    }
+
+    /// The error code of the GOAWAY the peer sent with one, if it did.
+    pub(crate) fn go_away_error(&self) -> Option<Reason> {
+        self.inner.lock().go_away_error
+    }
+
+    /// The flow-controlled octets of the DATA frames the connection sent so far.
+    pub(crate) fn data_sent(&self) -> u64 {
+        self.inner.lock().actions.send.data_sent()
+    }
+
+    /// Whether the request recorded as `recorded` went out on this connection.
+    pub(crate) fn carries(&self, recorded: u32) -> bool {
+        self.inner.lock().opened_stream(recorded).is_some()
+    }
+
+    /// Queues `priority`, renumbered as [`Inner::recorded_stream`] does when it goes out; a
+    /// dependency on a stream this connection lacks is on the root instead, and a stream it
+    /// lacks gets none.
+    pub(crate) fn send_priority(&self, priority: frame::Priority) {
+        self.queue(ControlFrame::Priority(priority));
+    }
+
+    /// Queues a PRIORITY_UPDATE frame (RFC 9218) giving `stream_id` the priority
+    /// `field_value`, renumbered as [`Inner::recorded_stream`] does when it goes out; none
+    /// for a stream this connection lacks.
+    pub(crate) fn send_priority_update(&self, stream_id: u32, field_value: &[u8]) {
+        self.queue(ControlFrame::PriorityUpdate(
+            stream_id,
+            Bytes::copy_from_slice(field_value),
+        ));
+    }
+
+    /// Queues a WINDOW_UPDATE of `increment` for the connection (`stream_id` 0) or the
+    /// request recorded as `stream_id`, whose window it grows as it goes out; none for a
+    /// request not sent here.
+    pub(crate) fn send_window_update(&self, stream_id: u32, increment: WindowSize) {
+        self.queue(ControlFrame::WindowUpdate(stream_id, increment));
+    }
+
+    /// Queues a GOAWAY frame of `reason` and `debug_data` naming `last_stream_id`, a request's
+    /// renumbered as [`Inner::recorded_stream`] does when it goes out; the connection's close
+    /// then sends no GOAWAY of its own.
+    pub(crate) fn send_go_away(&self, last_stream_id: u32, reason: Reason, debug_data: &[u8]) {
+        self.queue(ControlFrame::GoAway(
+            last_stream_id,
+            reason,
+            Bytes::copy_from_slice(debug_data),
+        ));
+    }
+
+    /// Leaves closing the connection to its caller: it sends no GOAWAY of its own, and stays
+    /// open past the peer's until the peer closes it or its handles are dropped.
+    pub(crate) fn leave_close_to_caller(&self) {
+        self.inner.lock().leaves_close = true;
+    }
+
+    /// Has the streams dropped, or whose bodies fail, from now on end with the connection
+    /// rather than be reset, but for those [`Self::cancel_with`] gave a reason.
+    pub(crate) fn end_streams_with_connection(&self) {
+        self.inner.lock().ends_streams = true;
+    }
+
+    /// Calls `go_away` with each GOAWAY the peer sends: its last stream, numbered as
+    /// [`Inner::recorded_id`] does, its error code, its debug data, the open requests sent
+    /// here past that stream, which it leaves unprocessed, and where it came in the
+    /// response to each request sent here up to that stream, as recorded.
+    pub(crate) fn on_go_away(
+        &self,
+        go_away: impl Fn(u32, Reason, Bytes, &[u32], &[(u32, ResponsePosition)])
+            + std::marker::Send
+            + Sync
+            + 'static,
+    ) {
+        self.inner.lock().go_away_hook = Some(GoAwayHook(Arc::new(go_away)));
+    }
+
+    /// Calls `error` with the error code of the GOAWAY the connection sends on the
+    /// connection error it detects in what the peer sent, if it does.
+    pub(crate) fn on_connection_error(
+        &self,
+        error: impl FnOnce(Reason) + std::marker::Send + 'static,
+    ) {
+        self.inner.lock().error_hook = Some(ErrorHook(Box::new(error)));
+    }
+
+    /// Resolves once the frames queued (see [`Queued`]) went out on the transport, and the
+    /// requests on their way here (see [`Self::expect_request`]) were sent here, or the
+    /// connection ended.
+    pub(crate) async fn sent(&self) {
+        std::future::poll_fn(|cx| {
+            let mut me = self.inner.lock();
+            if (me.control.is_empty() && !me.control_unflushed && me.expected.is_empty())
+                || me.actions.conn_error.is_some()
+            {
+                return Poll::Ready(());
+            }
+            me.sent_tasks.push(cx.waker().clone());
+            Poll::Pending
+        })
+        .await
+    }
+
+    /// Queues `frames` to go out right ahead of the next request's HEADERS, after the
+    /// preface frames still waiting for it, as those do.
+    pub(crate) fn send_before_next_request(&self, frames: Vec<PrefaceFrame>) {
+        self.inner.lock().preface_frames.extend(frames);
+    }
+
+    /// Tells that the request recorded as `recorded` won't be sent on this connection, so
+    /// the frames following it (see [`Queued`]) no longer wait for it.
+    pub(crate) fn release_request(&self, recorded: u32) {
+        let mut me = self.inner.lock();
+        me.held.retain(|held| *held != recorded);
+        if me.opened_stream(recorded).is_some() || me.released.contains(&recorded) {
+            return;
+        }
+        if me.released.len() == RECORDED_STREAMS {
+            me.released.pop_front();
+        }
+        me.released.push_back(recorded);
+        if let Some(task) = me.actions.task.take() {
+            task.wake();
+        }
+    }
+
+    /// Tells that the request recorded as `recorded` is held before it goes out, here or on
+    /// another connection: the frames following it (see [`Queued`]) don't wait for it, but
+    /// those about its stream do, until its HEADERS went out here or it is released (see
+    /// [`Self::release_request`]).
+    pub(crate) fn hold_request(&self, recorded: u32) {
+        let mut me = self.inner.lock();
+        if me.opened_stream(recorded).is_some() {
+            return;
+        }
+        if me.held.len() == RECORDED_STREAMS {
+            me.held.pop_front();
+        }
+        me.held.push_back(recorded);
+        if let Some(task) = me.actions.task.take() {
+            task.wake();
+        }
+    }
+
+    /// Tells that the request recorded as `recorded` is on its way to this connection: until
+    /// it is sent here, or the [`ExpectedRequest`] returned is dropped, the frames following
+    /// a later request that don't wait for that one's HEADERS here (it was released or held,
+    /// see [`Self::release_request`]) wait for this one's (see [`Inner::sent_before`]).
+    pub(crate) fn expect_request(&self, recorded: u32) -> ExpectedRequest {
+        static TOKENS: AtomicU64 = AtomicU64::new(0);
+        let token = TOKENS.fetch_add(1, Ordering::Relaxed);
+        self.inner.lock().expected.push((token, recorded));
+        ExpectedRequest {
+            inner: Arc::downgrade(&self.inner),
+            token,
+        }
+    }
+
+    /// Makes the receive window of the request recorded as `recorded`, if sent here, grow
+    /// only by the WINDOW_UPDATEs [`Self::send_window_update`] sends, as the connection's
+    /// does for the data it receives (see [`FlowControl::set_mirror`]).
+    pub(crate) fn mirror_stream_window(&self, recorded: u32) {
+        let mut me = self.inner.lock();
+        let me = &mut *me;
+        let Some(stream_id) = me.opened_stream(recorded) else {
+            return;
+        };
+        // A response received whole closed its stream, whose data may not be taken yet.
+        if let Some(mut stream) = me.store.find_held_mut(&stream_id) {
+            stream.recv_flow.set_mirror();
+            me.actions
+                .recv
+                .announce_window_at_once(&mut me.actions.task);
+        }
+    }
+
+    /// Whether the request recorded as `recorded` went out here with its body laid out as
+    /// a [`SendBodyLayout`] said, so with the padding of the frames it gave.
+    pub(crate) fn lays_out_body(&self, recorded: u32) -> bool {
+        let mut me = self.inner.lock();
+        let Some(stream_id) = me.opened_stream(recorded) else {
+            return false;
+        };
+        me.store
+            .find_held_mut(&stream_id)
+            .map_or(false, |stream| stream.body_layout.is_some())
+    }
+
+    /// Queues `frame` for the connection's task, waking it; none once the connection sends
+    /// nothing more (see [`Inner::finished`]).
+    fn queue(&self, frame: ControlFrame) {
+        let mut me = self.inner.lock();
+        if me.finished() {
+            return;
+        }
+        // A GOAWAY supersedes one queued that didn't go out yet (RFC 9113 §6.8).
+        if matches!(frame, ControlFrame::GoAway(..)) {
+            if let Some(at) = me
+                .control
+                .iter()
+                .position(|queued| matches!(queued.frame, ControlFrame::GoAway(..)))
+            {
+                let superseded = me.control.remove(at).expect("a frame is queued");
+                me.control_octets -= superseded.frame.octets();
+            }
+        }
+        me.control_octets += frame.octets();
+        me.control.push_back(Queued {
+            after: self.after,
+            frame,
+        });
+        if let Some(task) = me.actions.task.take() {
+            task.wake();
+        }
+    }
+}
+
+/// `dependency` depending on `id`, a stream renumbered for `stream`'s priority, instead: on
+/// the root when it's none, or `stream` itself.
+fn renumbered_dependency(
+    dependency: StreamDependency,
+    id: Option<StreamId>,
+    stream: StreamId,
+) -> StreamDependency {
+    dependency.depending_on(id.filter(|id| *id != stream).unwrap_or(StreamId::ZERO))
+}
+
+/// `frame` as a frame to send.
+fn leading_frame<B>(frame: frame::Leading) -> Frame<B> {
+    match frame {
+        frame::Leading::Priority(frame) => frame.into(),
+        frame::Leading::WindowUpdate(frame) => frame.into(),
+        frame::Leading::Settings(frame) => frame.into(),
+        frame::Leading::Ping(frame) => frame.into(),
+        frame::Leading::Unknown(frame) => frame.into(),
+        frame::Leading::GoAway(frame) => frame.into(),
+        frame::Leading::RelayedAck(_) => frame::Settings::ack().into(),
+        frame::Leading::EmptyData(..) => unreachable!("a control frame is no DATA frame"),
+    }
+}
+
 impl Inner {
+    /// Resets the stream `key` refers to, whose request just ended, as its client reset it
+    /// before then (see [`Control::cancel_with`]): the client's reset followed its end. A
+    /// stream its response ended already is left closed.
+    fn reset_as_client_did<B>(&mut self, key: store::Key, send_buffer: &mut Buffer<Frame<B>>) {
+        let stream = self.store.resolve(key);
+        if let (Some(reason), false) = (stream.cancel_reason, stream.state.is_closed()) {
+            if let Err(crate::proto::error::GoAway { .. }) = self.actions.send_reset(
+                stream,
+                reason,
+                Initiator::User,
+                &mut self.counts,
+                send_buffer,
+            ) {
+                unreachable!("Initiator::User should not error sending reset");
+            }
+        }
+    }
+
+    /// Writes the queued frames (see [`Queued`]) whose turn came, in order, the relayed
+    /// SETTINGS an acknowledgement among them acknowledges applying as it goes.
+    fn poll_control<T, B>(
+        &mut self,
+        send_buffer: &mut Buffer<Frame<B>>,
+        cx: &mut Context,
+        dst: &mut Codec<T, Prioritized<B>>,
+    ) -> Poll<Result<(), Error>>
+    where
+        T: AsyncWrite + Unpin,
+        B: Buf,
+    {
+        for id in std::mem::take(&mut self.resets) {
+            if let Some(stream) = self.store.find_mut(&id) {
+                let reason = stream.cancel_reason.unwrap_or(Reason::CANCEL);
+                if let Err(crate::proto::error::GoAway { .. }) = self.actions.send_reset(
+                    stream,
+                    reason,
+                    Initiator::User,
+                    &mut self.counts,
+                    send_buffer,
+                ) {
+                    unreachable!("Initiator::User should not error sending reset");
+                }
+            }
+        }
+        let mut at = 0;
+        while let Some(queued) = self.control.get(at) {
+            if !self.follows(queued.after) {
+                break;
+            }
+            // One about a held request's stream waits for it, the frames after it don't.
+            if self.awaits_held(&queued.frame, 0) {
+                at += 1;
+                continue;
+            }
+            ready!(dst.poll_ready(cx))?;
+            let queued = self.control.remove(at).expect("a frame is queued");
+            self.control_octets -= queued.frame.octets();
+            let acknowledges = matches!(queued.frame, ControlFrame::SettingsAck);
+            if let Some(frame) = self.control_frame(queued.frame) {
+                dst.buffer(leading_frame(frame))
+                    .expect("invalid control frame");
+                self.control_unflushed = true;
+            }
+            if acknowledges {
+                if let Some(settings) = self.pop_relayed_settings() {
+                    self.apply_relayed_settings(&settings, send_buffer, dst)?;
+                }
+            }
+        }
+        if !self.backlogged() {
+            for task in self.room_tasks.drain(..) {
+                task.wake();
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    /// Whether the frames a [`Control`] queued are as many, or as large, as it lets wait
+    /// their turn.
+    fn backlogged(&self) -> bool {
+        self.control.len() >= CONTROL_FRAMES || self.control_octets >= CONTROL_OCTETS
+    }
+
+    /// Whether the connection sends nothing more that counts: it ended, or failed, or its
+    /// peer sent a GOAWAY with an error code.
+    fn finished(&self) -> bool {
+        self.ended || self.go_away_error.is_some()
+    }
+
+    /// The earliest relayed SETTINGS frame awaiting the relayed peer's acknowledgement, which
+    /// its acknowledgement going out takes.
+    fn pop_relayed_settings(&mut self) -> Option<frame::Settings> {
+        let settings = self.relayed_settings.pop_front()?;
+        self.relayed_settings_octets -= settings.payload_len();
+        Some(settings)
+    }
+
+    /// Applies `settings`, a relayed SETTINGS frame of the peer's whose acknowledgement
+    /// just went out (see [`Control::send_settings_ack`]): the frames written from now on
+    /// follow it, those before didn't, as the peer expects.
+    fn apply_relayed_settings<T, B>(
+        &mut self,
+        settings: &frame::Settings,
+        send_buffer: &mut Buffer<Frame<B>>,
+        dst: &mut Codec<T, Prioritized<B>>,
+    ) -> Result<(), Error>
+    where
+        T: AsyncWrite + Unpin,
+        B: Buf,
+    {
+        if let Some(val) = settings.header_table_size() {
+            dst.set_send_header_table_size(val as usize);
+        }
+        if let Some(val) = settings.max_frame_size() {
+            dst.set_max_send_frame_size(val as usize);
+        }
+        self.apply_relayed_stream_settings(settings, send_buffer)
+    }
+
+    /// Applies `settings`, as [`Self::apply_relayed_settings`] does, but to the codec,
+    /// which applied them as their acknowledgement went out leading a request's HEADERS.
+    fn apply_relayed_stream_settings<B>(
+        &mut self,
+        settings: &frame::Settings,
+        send_buffer: &mut Buffer<Frame<B>>,
+    ) -> Result<(), Error> {
+        self.counts.apply_remote_settings(settings, false);
+        self.actions.send.apply_remote_settings(
+            settings,
+            send_buffer,
+            &mut self.store,
+            &mut self.counts,
+            &mut self.actions.task,
+        )?;
+        if let Some(relay) = &self.relay {
+            relay.wake_reader();
+        }
+        Ok(())
+    }
+
+    /// Relays the peer's frames no longer (see [`Control::relay_received`]), acknowledging
+    /// the relayed SETTINGS and PINGs whose acknowledgements the relayed peer didn't send.
+    fn end_relay(&mut self) {
+        if let Some(relay) = self.relay.take() {
+            relay.end();
+            relay.wake_reader();
+        }
+        // The relayed peer's acknowledgements waiting for a request that may never go out
+        // here give way to the connection's own.
+        let mut queued = 0;
+        let mut at = 0;
+        while let Some(waiting) = self.control.get(at) {
+            if !matches!(waiting.frame, ControlFrame::SettingsAck) {
+                at += 1;
+            } else if self.follows(waiting.after) {
+                queued += 1;
+                at += 1;
+            } else {
+                let dropped = self.control.remove(at).expect("a frame is queued");
+                self.control_octets -= dropped.frame.octets();
+            }
+        }
+        let acks = self.relayed_settings.len().saturating_sub(queued);
+        let pongs = std::mem::take(&mut self.relayed_peer_pings);
+        // Ahead of the frames queued, which may wait for a request that never opens.
+        let mut control: VecDeque<Queued> = std::iter::repeat_with(|| ControlFrame::SettingsAck)
+            .take(acks)
+            .chain(pongs.into_iter().map(ControlFrame::Pong))
+            .map(|frame| Queued { after: 0, frame })
+            .collect();
+        control.append(&mut self.control);
+        self.control = control;
+        if let Some(task) = self.actions.task.take() {
+            task.wake();
+        }
+    }
+
+    /// Whether `frame` is about the stream of a held request but `except` (see
+    /// [`Control::hold_request`]) whose HEADERS didn't go out here yet, so waits for it.
+    fn awaits_held(&self, frame: &ControlFrame, except: u32) -> bool {
+        let recorded = match frame {
+            ControlFrame::Unknown(_, _, stream_id, _)
+            | ControlFrame::PriorityUpdate(stream_id, _)
+            | ControlFrame::WindowUpdate(stream_id, _) => *stream_id,
+            ControlFrame::Priority(priority) => priority.stream_id().into(),
+            _ => return false,
+        };
+        recorded != 0
+            && recorded != except
+            && self.held.contains(&recorded)
+            && self
+                .opened_stream(recorded)
+                .map_or(true, |opened| opened > self.actions.send.headers_sent())
+    }
+
+    /// Whether the frames following the request recorded as `after` may go out (see
+    /// [`Queued::after`]).
+    fn follows(&self, after: u32) -> bool {
+        after == 0
+            || ((self.released.contains(&after) || self.held.contains(&after))
+                && self.sent_before(after))
+            || match self.opened_stream(after) {
+                Some(opened) => opened <= self.actions.send.headers_sent(),
+                None => self
+                    .recorded_streams
+                    .iter()
+                    .any(|(recorded, _)| *recorded > after),
+            }
+    }
+
+    /// `frame` as this connection sends it, its streams renumbered (see
+    /// [`Self::recorded_stream`]) and a WINDOW_UPDATE's window grown by its increment;
+    /// `None` for one about a request this connection didn't send, or an increment the
+    /// window can't take.
+    fn control_frame(&mut self, frame: ControlFrame) -> Option<frame::Leading> {
+        Some(match frame {
+            ControlFrame::Settings(frame) => frame::Leading::Settings(frame),
+            ControlFrame::SettingsAck => frame::Leading::Settings(frame::Settings::ack()),
+            ControlFrame::Ping(payload) => {
+                self.sent_relayed_ping(payload);
+                frame::Leading::Ping(frame::Ping::new(payload))
+            }
+            ControlFrame::Pong(payload) => frame::Leading::Ping(frame::Ping::pong(payload)),
+            ControlFrame::Unknown(kind, flags, stream_id, payload) => {
+                let stream_id = match stream_id {
+                    0 => 0,
+                    id => self.recorded_stream(id)?.into(),
+                };
+                frame::Leading::Unknown(frame::Unknown::new(kind, flags, stream_id, payload))
+            }
+            ControlFrame::Priority(priority) => {
+                let stream_id = self.recorded_stream(priority.stream_id().into())?;
+                let dependency = priority.dependency();
+                frame::Leading::Priority(frame::Priority::new(
+                    stream_id,
+                    renumbered_dependency(
+                        dependency,
+                        self.recorded_stream(dependency.dependency_id().into()),
+                        stream_id,
+                    ),
+                ))
+            }
+            ControlFrame::PriorityUpdate(stream_id, field_value) => {
+                let stream_id = self.recorded_stream(stream_id)?;
+                let payload = [&u32::from(stream_id).to_be_bytes()[..], &field_value[..]].concat();
+                frame::Leading::Unknown(frame::Unknown::new(PRIORITY_UPDATE, 0, 0, payload.into()))
+            }
+            ControlFrame::WindowUpdate(0, increment) => {
+                self.actions.recv.inc_connection_window([increment]).ok()?;
+                frame::Leading::WindowUpdate(frame::WindowUpdate::new(StreamId::ZERO, increment))
+            }
+            ControlFrame::WindowUpdate(stream_id, increment) => {
+                let stream_id = self.opened_stream(stream_id)?;
+                if let Some(mut stream) = self.store.find_mut(&stream_id) {
+                    if stream.own_window {
+                        return None;
+                    }
+                    stream.recv_flow.inc_recv_window(increment).ok()?;
+                }
+                frame::Leading::WindowUpdate(frame::WindowUpdate::new(stream_id, increment))
+            }
+            ControlFrame::GoAway(last_stream_id, reason, debug_data) => {
+                self.went_away = true;
+                // A client-initiated stream is a request's.
+                let renumbered = Some(last_stream_id)
+                    .filter(|id| id % 2 == 1)
+                    .and_then(|id| self.recorded_stream(id));
+                frame::Leading::GoAway(frame::GoAway::with_debug_data(
+                    renumbered.unwrap_or(StreamId::from(last_stream_id)),
+                    reason,
+                    debug_data,
+                ))
+            }
+        })
+    }
+
+    /// Hands `frame`, just received, to the caller relaying the frames past the peer's
+    /// connection preface (see [`Control::relay_received`]), if there is one and the
+    /// preface didn't take it, a request's stream numbered as it was recorded (see
+    /// [`HeadersFrameOptions::recorded_stream_id`]); a WINDOW_UPDATE or unknown frame for a
+    /// stream of no such request goes to no one. Whether it did; a caller gone relays nothing more.
+    fn relay(&mut self, mut frame: LoggedFrame) -> bool {
+        let Some(relay) = &self.relay else {
+            return false;
+        };
+        if relay.preface.took_latest() {
+            return false;
+        }
+        // Its grants for an own window are for the data sent here, not the relayed peer's.
+        if let LoggedFrame::WindowUpdate { stream_id, .. } = frame {
+            if matches!(self.store.find_mut(&StreamId::from(stream_id)), Some(stream) if stream.own_window)
+            {
+                return false;
+            }
+        }
+        match &mut frame {
+            LoggedFrame::WindowUpdate { stream_id, .. }
+            | LoggedFrame::Unknown { stream_id, .. }
+                if *stream_id != 0 =>
+            {
+                match self.recorded_request(StreamId::from(*stream_id)) {
+                    Some(recorded) => *stream_id = recorded,
+                    None => {
+                        tracing::debug!(
+                            stream_id = *stream_id,
+                            "frame on a stream of no recorded request"
+                        );
+                        return false;
+                    }
+                }
+            }
+            LoggedFrame::Priority {
+                stream_id,
+                priority,
+            } => {
+                let recorded = |id: u32| match id {
+                    0 => Some(0),
+                    id => self.recorded_request(StreamId::from(id)),
+                };
+                match (recorded(*stream_id), recorded(priority.dependency)) {
+                    (Some(recorded), Some(dependency)) => {
+                        *stream_id = recorded;
+                        priority.dependency = dependency;
+                    }
+                    _ => {
+                        tracing::debug!(
+                            stream_id = *stream_id,
+                            "PRIORITY about a stream of no recorded request"
+                        );
+                        return false;
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let LoggedFrame::Ping {
+            ack: false,
+            payload,
+        } = frame
+        {
+            self.relayed_peer_pings.push_back(payload);
+        }
+        relay.push(frame);
+        true
+    }
+
+    /// Hands `ack`, the peer's acknowledgement of a SETTINGS frame or PING sent for a
+    /// relaying caller, to that caller (see [`Self::relay`]), or keeps it for the caller
+    /// relaying from now on, as the first frames it gets, while none does yet.
+    fn relay_ack(&mut self, ack: LoggedFrame) {
+        if self.relay.is_none() {
+            if self.unrelayed_acks.len() == RELAYED_PINGS {
+                self.unrelayed_acks.pop_front();
+            }
+            self.unrelayed_acks.push_back(ack);
+            return;
+        }
+        self.relay(ack);
+    }
+
+    /// Notes a PING carrying `payload` sent for a relaying caller, awaiting its
+    /// acknowledgement.
+    fn sent_relayed_ping(&mut self, payload: [u8; 8]) {
+        if self.relayed_pings.len() == RELAYED_PINGS {
+            self.relayed_pings.pop_front();
+            self.unrecorded_pings += 1;
+        }
+        self.relayed_pings.push_back(payload);
+    }
+
+    /// The request, as recorded (see [`HeadersFrameOptions::recorded_stream_id`]), that went
+    /// out on `opened` here, if one did.
+    fn recorded_request(&self, opened: StreamId) -> Option<u32> {
+        self.recorded_streams
+            .iter()
+            .rev()
+            .find(|(_, id)| *id == opened)
+            .map(|(recorded, _)| *recorded)
+    }
+
+    /// Whether the requests recorded below `after` that come here went out as far as they go
+    /// now: none is still on its way (see [`Control::expect_request`]) nor has its HEADERS
+    /// waiting to go. While the peer's limit on concurrent streams keeps one from opening,
+    /// which those behind it wait for too, they needn't: the peer's streams may need the
+    /// frames following them to end.
+    fn sent_before(&self, after: u32) -> bool {
+        if self.actions.send.has_pending_open() && !self.counts.can_inc_num_send_streams() {
+            return true;
+        }
+        let headers_sent = self.actions.send.headers_sent();
+        !self.expected.iter().any(|(_, expected)| *expected < after)
+            && self.recorded_streams.iter().all(|(recorded, opened)| {
+                *recorded >= after
+                    || *opened <= headers_sent
+                    || !self.store.find(opened).map_or(false, |stream| {
+                        stream.is_pending_open || stream.is_pending_send
+                    })
+            })
+    }
+
+    /// The stream the request recorded as `recorded` (see
+    /// [`HeadersFrameOptions::recorded_stream_id`]) went out on here, if it did.
+    fn opened_stream(&self, recorded: u32) -> Option<StreamId> {
+        self.recorded_streams
+            .iter()
+            .rev()
+            .find(|(id, _)| *id == recorded)
+            .map(|(_, opened)| *opened)
+    }
+
+    /// `id`, a stream of this connection's, numbered as the connection requests were
+    /// recorded on numbered it: as the latest request sent here on it or below it was (see
+    /// [`HeadersFrameOptions::recorded_stream_id`]); `id` itself when none was, and for the
+    /// highest stream.
+    fn recorded_id(&self, id: StreamId) -> u32 {
+        if id == StreamId::MAX {
+            return id.into();
+        }
+        self.recorded_streams
+            .iter()
+            .filter(|(_, opened)| *opened <= id)
+            .map(|(recorded, _)| *recorded)
+            .max()
+            .unwrap_or(id.into())
+    }
+
+    /// The stream this connection uses for `id`, a stream as the connection requests were
+    /// recorded on numbered it: that of the request recorded as `id` (see
+    /// [`HeadersFrameOptions::recorded_stream_id`]); `id` itself below the first request's
+    /// (see [`Self::first_request`]), a stream only PRIORITY frames name; and past the
+    /// latest such request's, a
+    /// stream no request opened yet, as far past the stream that request went out on, as
+    /// requests sent in order open it. `None` for a stream of a request not sent here.
+    fn recorded_stream(&self, id: u32) -> Option<StreamId> {
+        let Some(first) = self.first_request() else {
+            return Some(StreamId::from(id));
+        };
+        if id < first {
+            return Some(StreamId::from(id));
+        }
+        if let Some(opened) = self.opened_stream(id) {
+            return Some(opened);
+        }
+        let (latest, opened) = self
+            .recorded_streams
+            .iter()
+            .max_by_key(|(recorded, _)| *recorded)?;
+        (id > *latest).then(|| {
+            StreamId::from(
+                (id - latest).saturating_add(u32::from(*opened)) & u32::from(StreamId::MAX),
+            )
+        })
+    }
+
+    /// The stream of the first request, as the connection requests were recorded on
+    /// numbered it (see [`HeadersFrameOptions::first_recorded_stream_id`]), else of the
+    /// first recorded here: those below it are idle streams.
+    fn first_request(&self) -> Option<u32> {
+        self.first_recorded
+            .or_else(|| self.recorded_streams.front().map(|(id, _)| *id))
+    }
+
+    /// The stream this connection uses for `id`, a stream as the connection a request was
+    /// recorded on numbered it, where that request (`recorded`) is sent as `opened` (see
+    /// [`HeadersFrameOptions::recorded_stream_id`]); `None` for a stream of a request not
+    /// sent here.
+    fn renumber(&self, id: u32, recorded: u32, opened: StreamId) -> Option<StreamId> {
+        if id == 0 {
+            return Some(StreamId::ZERO);
+        }
+        if id == recorded {
+            return Some(opened);
+        }
+        if id > recorded {
+            return Some(StreamId::from(
+                (id - recorded).saturating_add(opened.into()) & u32::from(StreamId::MAX),
+            ));
+        }
+        if id < self.first_request().unwrap_or(recorded) {
+            return Some(StreamId::from(id));
+        }
+        self.opened_stream(id)
+    }
+
+    /// `payload`, a PRIORITY_UPDATE frame's, with its prioritized stream renumbered (see
+    /// [`Self::renumber`]); `None` for a stream of a request not sent here.
+    fn renumber_priority_update(
+        &self,
+        payload: Bytes,
+        recorded: u32,
+        opened: StreamId,
+    ) -> Option<Bytes> {
+        if payload.len() < 4 {
+            return Some(payload);
+        }
+        let mut field_value = payload;
+        let id = field_value.get_u32() & u32::from(StreamId::MAX);
+        let id = u32::from(self.renumber(id, recorded, opened)?);
+        Some([&id.to_be_bytes()[..], &field_value[..]].concat().into())
+    }
+
+    /// `priority` with its stream and dependency renumbered (see [`Self::renumber`]);
+    /// `None` for a stream of a request not sent here.
+    fn renumber_priority(
+        &self,
+        priority: frame::Priority,
+        recorded: u32,
+        opened: StreamId,
+    ) -> Option<frame::Priority> {
+        let stream_id = self.renumber(priority.stream_id().into(), recorded, opened)?;
+        let dependency = priority.dependency();
+        Some(frame::Priority::new(
+            stream_id,
+            renumbered_dependency(
+                dependency,
+                self.renumber(dependency.dependency_id().into(), recorded, opened),
+                stream_id,
+            ),
+        ))
+    }
+
     fn new(peer: peer::Dyn, config: Config) -> Arc<Mutex<Self>> {
         Arc::new(Mutex::new(Inner {
             counts: Counts::new(peer, &config),
@@ -457,6 +2116,37 @@ impl Inner {
             headers_stream_dependency: config.headers_stream_dependency,
             headers_pseudo_order: config.headers_pseudo_order,
             priorities: config.priorities,
+            preface_frames: config.preface_frames,
+            settings_acks: 0,
+            control: VecDeque::new(),
+            released: VecDeque::new(),
+            held: VecDeque::new(),
+            cancels: VecDeque::new(),
+            expected: Vec::new(),
+            resets: Vec::new(),
+            went_away: false,
+            leaves_close: false,
+            ends_streams: false,
+            go_away_hook: None,
+            error_hook: None,
+            control_unflushed: false,
+            sent_tasks: Vec::new(),
+            room_tasks: Vec::new(),
+            ended: false,
+            go_away_error: None,
+            frame_log: config.frame_log,
+            received_frame_log: config.received_frame_log,
+            recorded_streams: VecDeque::new(),
+            recorded_numbering: None,
+            first_recorded: None,
+            relay: None,
+            relayed_pings: VecDeque::new(),
+            unrecorded_pings: 0,
+            unrelayed_acks: VecDeque::new(),
+            relayed_settings: VecDeque::new(),
+            relayed_settings_octets: 0,
+            relayed_peer_pings: VecDeque::new(),
+            control_octets: 0,
         }))
     }
 
@@ -488,6 +2178,10 @@ impl Inner {
                 // Server: we can't reset a stream before having received
                 // the request headers, so don't allow.
                 if !peer.is_server() {
+                    if self.counts.reset_forgotten(id) {
+                        tracing::trace!("recv_headers for reset stream={:?}, ignoring", id);
+                        return Ok(());
+                    }
                     // This may be response headers for a stream we've already
                     // forgotten about...
                     if self.actions.may_have_forgotten_stream(peer, id) {
@@ -609,6 +2303,13 @@ impl Inner {
                     let sz = sz as WindowSize;
                     self.actions.recv.ignore_data(sz)?;
 
+                    return Ok(());
+                }
+
+                if self.counts.reset_forgotten(id) {
+                    tracing::trace!("recv_data for reset stream={:?}, ignoring", id);
+                    let sz = frame.flow_controlled_len() as WindowSize;
+                    self.actions.recv.ignore_data(sz)?;
                     return Ok(());
                 }
 
@@ -771,6 +2472,14 @@ impl Inner {
         });
 
         actions.conn_error = Some(err);
+        self.ended = true;
+        // The caller relaying the peer's frames gets no more.
+        if let Some(relay) = self.relay.take() {
+            relay.end();
+        }
+        for task in self.room_tasks.drain(..) {
+            task.wake();
+        }
 
         last_processed_id
     }
@@ -780,6 +2489,7 @@ impl Inner {
         send_buffer: &SendBuffer<B>,
         frame: &frame::GoAway,
     ) -> Result<(), Error> {
+        let recorded = self.recorded_id(frame.last_stream_id());
         let actions = &mut self.actions;
         let counts = &mut self.counts;
         let mut send_buffer = send_buffer.inner.lock();
@@ -789,7 +2499,48 @@ impl Inner {
 
         actions.send.recv_go_away(last_stream_id)?;
 
+        if let Some(hook) = &self.go_away_hook {
+            let refused: Vec<u32> = self
+                .recorded_streams
+                .iter()
+                .filter(|(_, opened)| *opened > last_stream_id && self.store.contains(opened))
+                .map(|(recorded, _)| *recorded)
+                .collect();
+            // Those whose streams are gone were received whole.
+            let store = &mut self.store;
+            let positions: Vec<(u32, ResponsePosition)> = self
+                .recorded_streams
+                .iter()
+                .filter(|(_, opened)| *opened <= last_stream_id)
+                .map(|(recorded, opened)| {
+                    let position = match store.find_mut(opened) {
+                        Some(stream) if stream.state.is_recv_headers() => {
+                            ResponsePosition::BeforeHead
+                        }
+                        Some(stream) if stream.state.is_recv_streaming() => {
+                            ResponsePosition::InBody(stream.data_received)
+                        }
+                        _ => ResponsePosition::Ended,
+                    };
+                    (*recorded, position)
+                })
+                .collect();
+            (hook.0)(
+                recorded,
+                frame.reason(),
+                frame.debug_data().clone(),
+                &refused,
+                &positions,
+            );
+        }
+
         let err = Error::remote_go_away(frame.debug_data().clone(), frame.reason());
+        if frame.reason() != Reason::NO_ERROR {
+            self.go_away_error = Some(frame.reason());
+            for task in self.room_tasks.drain(..) {
+                task.wake();
+            }
+        }
 
         let peer = counts.peer();
         self.store.for_each(|stream| {
@@ -815,7 +2566,7 @@ impl Inner {
         let promised_id = frame.promised_id();
 
         // First, ensure that the initiating stream is still in a valid state.
-        let parent_key = match self.store.find_mut(&id) {
+        let (parent_key, refused) = match self.store.find_mut(&id) {
             Some(stream) => {
                 // The GOAWAY process has begun. All streams with a greater ID
                 // than specified as part of GOAWAY should be ignored.
@@ -828,13 +2579,16 @@ impl Inner {
                     return Ok(());
                 }
 
-                // The stream must be receive open
-                if !stream.state.ensure_recv_open()? {
+                // The stream must be receive open, unless reset here: a PUSH_PROMISE sent
+                // before the peer saw the reset still reserves its promised stream, which is
+                // then refused (RFC 9113 §5.1).
+                let reset = stream.state.is_local_error();
+                if !reset && !stream.state.ensure_recv_open()? {
                     proto_err!(conn: "recv_push_promise: initiating stream is not opened");
                     return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
                 }
 
-                stream.key()
+                (stream.key(), reset || stream.refuse_pushes)
             }
             None => {
                 proto_err!(conn: "recv_push_promise: initiating stream is in an invalid state");
@@ -866,13 +2620,14 @@ impl Inner {
         // this requires a bit of indirection to make the borrow checker happy.
         let child_key: Option<store::Key> = {
             // Create state for the stream
-            let stream = self.store.insert(promised_id, {
+            let mut stream = self.store.insert(promised_id, {
                 Stream::new(
                     promised_id,
                     self.actions.send.init_window_sz(),
                     self.actions.recv.init_window_sz(),
                 )
             });
+            stream.records_received = self.frame_log.is_some();
 
             let actions = &mut self.actions;
 
@@ -880,6 +2635,10 @@ impl Inner {
                 let stream_valid = actions.recv.recv_push_promise(frame, stream);
 
                 match stream_valid {
+                    Ok(()) if refused => {
+                        maybe_cancel(stream, actions, counts);
+                        Ok(None)
+                    }
                     Ok(()) => Ok(Some(stream.key())),
                     _ => {
                         let mut send_buffer = send_buffer.inner.lock();
@@ -930,6 +2689,14 @@ impl Inner {
 
         tracing::trace!("Streams::recv_eof");
 
+        self.ended = true;
+        for task in self.sent_tasks.drain(..).chain(self.room_tasks.drain(..)) {
+            task.wake();
+        }
+        if let Some(relay) = self.relay.take() {
+            relay.end();
+        }
+
         self.store.for_each(|stream| {
             counts.transition(stream, |counts, stream| {
                 actions.recv.recv_eof(stream);
@@ -949,13 +2716,16 @@ impl Inner {
         send_buffer: &SendBuffer<B>,
         cx: &mut Context,
         dst: &mut Codec<T, Prioritized<B>>,
-    ) -> Poll<io::Result<()>>
+    ) -> Poll<Result<(), Error>>
     where
         T: AsyncWrite + Unpin,
         B: Buf,
     {
         let mut send_buffer = send_buffer.inner.lock();
         let send_buffer = &mut *send_buffer;
+
+        // The caller's frames queued ahead of the HEADERS about to go out.
+        ready!(self.poll_control(send_buffer, cx, dst))?;
 
         // Send WINDOW_UPDATE frames first
         //
@@ -966,14 +2736,36 @@ impl Inner {
             .recv
             .poll_complete(cx, &mut self.store, &mut self.counts, dst))?;
 
-        // Send any other pending frames
-        ready!(self.actions.send.poll_complete(
-            cx,
-            send_buffer,
-            &mut self.store,
-            &mut self.counts,
-            dst
-        ))?;
+        // Send any other pending frames, the relayed SETTINGS a request's HEADERS
+        // acknowledged applying before those after it.
+        loop {
+            ready!(self.actions.send.poll_complete(
+                cx,
+                send_buffer,
+                &mut self.store,
+                &mut self.counts,
+                dst
+            ))?;
+            let acked = self.actions.send.take_relayed_acked();
+            if acked.is_empty() {
+                break;
+            }
+            for settings in &acked {
+                self.apply_relayed_stream_settings(settings, send_buffer)?;
+            }
+        }
+
+        // Those following the HEADERS that just went out.
+        ready!(self.poll_control(send_buffer, cx, dst))?;
+        if self.control_unflushed {
+            ready!(dst.flush(cx))?;
+            self.control_unflushed = false;
+        }
+        if self.control.is_empty() {
+            for task in self.sent_tasks.drain(..) {
+                task.wake();
+            }
+        }
 
         // Nothing else to do, track the task
         self.actions.task = Some(cx.waker().clone());
@@ -1100,6 +2892,12 @@ where
         me.counts.has_streams()
     }
 
+    /// Whether closing is left to the connection's caller (see
+    /// [`Control::leave_close_to_caller`]).
+    pub fn leaves_close(&self) -> bool {
+        self.inner.lock().leaves_close
+    }
+
     pub fn has_streams_or_other_references(&self) -> bool {
         let me = self.inner.lock();
         me.counts.has_streams() || me.refs > 1
@@ -1144,6 +2942,86 @@ where
 
 // ===== impl StreamRef =====
 
+/// The frames a body's chunk of `len` bytes goes as, after `index` chunks carrying data,
+/// as the DATA frames `layout` tells, held in `pending` until their chunk comes (see
+/// [`SendBodyLayout`]); empty for one frame carrying it unpadded.
+fn plan_data(
+    layout: &dyn BodyLayout,
+    pending: &mut VecDeque<DataFrame>,
+    index: u64,
+    len: usize,
+    end_stream: bool,
+) -> VecDeque<frame::PlannedFrame> {
+    let planned = |data, received: DataFrame| frame::PlannedFrame {
+        data,
+        padding: received.padding,
+    };
+    let empty = |received: &&DataFrame| {
+        received.index == index && received.len == 0 && !received.end_stream
+    };
+    pending.extend(layout.take((!end_stream).then_some(index)));
+    // The padding of the frames whose data went otherwise, or that came after the body's
+    // end, goes nowhere.
+    let mut unsent = 0;
+    pending.retain(|received| {
+        let kept = received.index >= index;
+        if !kept {
+            unsent += padding_octets(received);
+        }
+        kept
+    });
+    let mut plan = VecDeque::new();
+    if len == 0 && !end_stream {
+        // A chunk carrying nothing goes as the empty frame it stands for.
+        if let Some(received) = pending.front().filter(empty).copied() {
+            pending.pop_front();
+            plan.push_back(planned(true, received));
+        }
+    } else {
+        while let Some(received) = pending.front().filter(empty).copied() {
+            pending.pop_front();
+            plan.push_back(planned(false, received));
+        }
+        let carrying = pending.front().copied().filter(|received| {
+            received.index == index && received.len == len && (len > 0 || received.end_stream)
+        });
+        if carrying.is_some() {
+            pending.pop_front();
+        }
+        plan.push_back(frame::PlannedFrame {
+            data: true,
+            padding: carrying.and_then(|received| received.padding),
+        });
+        if end_stream && len > 0 {
+            for received in pending.drain(..) {
+                if received.len == 0 {
+                    plan.push_back(planned(false, received));
+                } else {
+                    unsent += padding_octets(&received);
+                }
+            }
+        }
+    }
+    if end_stream {
+        unsent += pending
+            .drain(..)
+            .map(|received| padding_octets(&received))
+            .sum::<usize>();
+    }
+    if unsent > 0 {
+        layout.padding_unsent(unsent);
+    }
+    if plan.iter().all(|frame| frame.padding.is_none()) && plan.len() <= 1 {
+        plan.clear();
+    }
+    plan
+}
+
+/// The window `received`'s padding takes, its pad length field included.
+fn padding_octets(received: &DataFrame) -> usize {
+    received.padding.map_or(0, |pad| usize::from(pad) + 1)
+}
+
 impl<B> StreamRef<B> {
     pub fn send_data(&mut self, data: B, end_stream: bool) -> Result<(), UserError>
     where
@@ -1161,15 +3039,32 @@ impl<B> StreamRef<B> {
             // Create the data frame
             let mut frame = frame::Data::new(stream.id, data);
             frame.set_end_stream(end_stream);
+            if let Some(layout) = stream.body_layout.clone() {
+                let len = frame.payload().remaining();
+                let index = stream.body_chunks;
+                *frame.plan_mut() =
+                    plan_data(&*layout, &mut stream.body_frames, index, len, end_stream);
+                if len > 0 {
+                    stream.body_chunks += 1;
+                }
+            }
 
             // Send the data frame
             actions
                 .send
                 .send_data(frame, send_buffer, stream, counts, &mut actions.task)
-        })
+        })?;
+        if end_stream {
+            me.reset_as_client_did(self.opaque.key, send_buffer);
+        }
+        Ok(())
     }
 
-    pub fn send_trailers(&mut self, trailers: HeaderMap) -> Result<(), UserError> {
+    pub fn send_trailers(
+        &mut self,
+        trailers: HeaderMap,
+        order: HeaderOrder,
+    ) -> Result<(), UserError> {
         let mut me = self.opaque.inner.lock();
         let me = &mut *me;
 
@@ -1180,13 +3075,37 @@ impl<B> StreamRef<B> {
 
         me.counts.transition(stream, |counts, stream| {
             // Create the trailers frame
-            let frame = frame::Headers::trailers(stream.id, trailers);
+            let mut frame = frame::Headers::trailers(stream.id, trailers);
+            frame.set_header_order(order);
+            if let Some(layout) = stream.body_layout.clone() {
+                // The empty frames after the body's last data go right ahead of them; the
+                // padding of the others left goes nowhere.
+                let id = stream.id;
+                let mut empty = Vec::new();
+                let mut unsent = 0;
+                for received in stream.body_frames.drain(..).chain(layout.take(None)) {
+                    if received.len == 0 && !received.end_stream {
+                        empty.push(frame::Leading::EmptyData(id, received.padding));
+                    } else {
+                        unsent += padding_octets(&received);
+                    }
+                }
+                frame.set_leading(empty);
+                if unsent > 0 {
+                    layout.padding_unsent(unsent);
+                }
+                if let Some(encoding) = layout.take_trailers() {
+                    frame.set_encoding(encoding);
+                }
+            }
 
             // Send the trailers frame
             actions
                 .send
                 .send_trailers(frame, send_buffer, stream, counts, &mut actions.task)
-        })
+        })?;
+        me.reset_as_client_did(self.opaque.key, send_buffer);
+        Ok(())
     }
 
     pub fn send_reset(&mut self, reason: Reason) {
@@ -1194,6 +3113,7 @@ impl<B> StreamRef<B> {
         let me = &mut *me;
 
         let stream = me.store.resolve(self.opaque.key);
+        let reason = stream.cancel_reason.unwrap_or(reason);
         let mut send_buffer = self.send_buffer.inner.lock();
         let send_buffer = &mut *send_buffer;
 
@@ -1211,6 +3131,32 @@ impl<B> StreamRef<B> {
                 unreachable!("Initiator::User should not error sending reset");
             }
         }
+    }
+
+    /// Resets the stream as [`Self::send_reset`] does, after the DATA it queued, as a reset
+    /// relayed from its client goes (see `Control::cancel_with`).
+    pub fn send_reset_after_data(&mut self, reason: Reason) {
+        {
+            let mut me = self.opaque.inner.lock();
+            let ends_streams = me.ends_streams;
+            let mut stream = me.store.resolve(self.opaque.key);
+            if ends_streams && stream.cancel_reason.is_none() {
+                return;
+            }
+            stream.cancel_reason.get_or_insert(reason);
+        }
+        self.send_reset(reason);
+    }
+
+    /// Calls `sent` once nothing the stream queued is still to go (see
+    /// `SendStream::on_sent`).
+    pub fn on_sent(&mut self, sent: Box<dyn FnOnce() + std::marker::Send>) {
+        let mut me = self.opaque.inner.lock();
+        let me = &mut *me;
+        let mut stream = me.store.resolve(self.opaque.key);
+        me.actions
+            .send
+            .on_sent(sent, &mut stream, &mut me.actions.task);
     }
 
     pub fn send_informational_headers(&mut self, frame: frame::Headers) -> Result<(), UserError> {
@@ -1255,6 +3201,7 @@ impl<B> StreamRef<B> {
         mut response: Response<()>,
         end_of_stream: bool,
     ) -> Result<(), UserError> {
+        let order = response.extensions_mut().remove::<HeaderOrder>();
         // Clear before taking lock, incase extensions contain a StreamRef.
         response.extensions_mut().clear();
         let mut me = self.opaque.inner.lock();
@@ -1266,7 +3213,8 @@ impl<B> StreamRef<B> {
         let send_buffer = &mut *send_buffer;
 
         me.counts.transition(stream, |counts, stream| {
-            let frame = server::Peer::convert_send_message(stream.id, response, end_of_stream);
+            let frame =
+                server::Peer::convert_send_message(stream.id, response, order, end_of_stream);
 
             actions
                 .send
@@ -1426,13 +3374,31 @@ impl OpaqueStreamRef {
         }
     }
     /// Called by a client to check for a received response.
-    pub fn poll_response(&mut self, cx: &Context) -> Poll<Result<Response<()>, proto::Error>> {
+    pub fn poll_response(&mut self, cx: &Context) -> Poll<Result<Response<()>, crate::Error>> {
         let mut me = self.inner.lock();
         let me = &mut *me;
 
         let mut stream = me.store.resolve(self.key);
 
-        me.actions.recv.poll_response(cx, &mut stream)
+        me.actions
+            .recv
+            .poll_response(cx, &mut stream)
+            .map_err(|err| match stream.header_list_too_large {
+                true => crate::Error::header_list_too_large(),
+                false => err.into(),
+            })
+            .map_ok(|mut response| {
+                if let Some(sent) = stream.sent_headers.take() {
+                    response.extensions_mut().insert(sent);
+                }
+                if let Some((encoding, body)) = &mut stream.received {
+                    response.extensions_mut().insert(ReceivedResponse {
+                        encoding: std::mem::take(encoding),
+                        body: body.clone(),
+                    });
+                }
+                response
+            })
     }
 
     /// Called by a client to check for informational responses (1xx status codes)
@@ -1482,10 +3448,15 @@ impl OpaqueStreamRef {
 
         let mut stream = me.store.resolve(self.key);
 
-        me.actions.recv.poll_data(cx, &mut stream)
+        me.actions
+            .recv
+            .poll_data(cx, &mut stream, &mut me.actions.task)
     }
 
-    pub fn poll_trailers(&mut self, cx: &Context) -> Poll<Option<Result<HeaderMap, proto::Error>>> {
+    pub fn poll_trailers(
+        &mut self,
+        cx: &Context,
+    ) -> Poll<Option<Result<(HeaderMap, HeaderOrder), proto::Error>>> {
         let mut me = self.inner.lock();
         let me = &mut *me;
 
@@ -1520,7 +3491,9 @@ impl OpaqueStreamRef {
 
         me.actions
             .recv
-            .release_capacity(capacity, &mut stream, &mut me.actions.task)
+            .release_capacity(capacity, &mut stream, &mut me.actions.task)?;
+        stream.take_data(capacity);
+        Ok(())
     }
 
     /// Clear the receive queue and set the status to no longer receive data frames.
@@ -1582,7 +3555,7 @@ impl Drop for OpaqueStreamRef {
 }
 
 // TODO: Move back in fn above
-fn drop_stream_ref(inner: &Mutex<Inner>, key: store::Key) {
+fn drop_stream_ref(inner: &Arc<Mutex<Inner>>, key: store::Key) {
     let mut me = inner.lock();
 
     let me = &mut *me;
@@ -1595,6 +3568,7 @@ fn drop_stream_ref(inner: &Mutex<Inner>, key: store::Key) {
     stream.ref_dec();
 
     let actions = &mut me.actions;
+    let ends_streams = me.ends_streams;
 
     // If the stream is not referenced and it is already
     // closed (does not have to go through logic below
@@ -1607,14 +3581,16 @@ fn drop_stream_ref(inner: &Mutex<Inner>, key: store::Key) {
     }
 
     me.counts.transition(stream, |counts, stream| {
-        maybe_cancel(stream, actions, counts);
+        if !ends_streams || stream.cancel_reason.is_some() {
+            maybe_cancel(stream, actions, counts);
+        }
 
         if stream.ref_count == 0 {
             // Release any recv window back to connection, no one can access
             // it anymore.
             actions
                 .recv
-                .release_closed_capacity(stream, &mut actions.task);
+                .release_closed_capacity(stream, &mut actions.task, || give_back(inner));
 
             // We won't be able to reach our push promises anymore
             let mut ppp = stream.pending_push_promises.take();
@@ -1627,19 +3603,34 @@ fn drop_stream_ref(inner: &Mutex<Inner>, key: store::Key) {
     });
 }
 
+/// Grows the receive window of `inner`'s connection, while it lives, by the octets given
+/// (see `BodyFrames::relay_reset`).
+fn give_back(inner: &Arc<Mutex<Inner>>) -> GiveBack {
+    let inner = Arc::downgrade(inner);
+    GiveBack(Box::new(move |octets| {
+        if let Some(inner) = inner.upgrade() {
+            let mut me = inner.lock();
+            let me = &mut *me;
+            me.actions.recv.give_back(octets, &mut me.actions.task);
+        }
+    }))
+}
+
 fn maybe_cancel(stream: &mut store::Ptr, actions: &mut Actions, counts: &mut Counts) {
     if stream.is_canceled_interest() {
         // Server is allowed to early respond without fully consuming the client input stream
         // But per the RFC, must send a RST_STREAM(NO_ERROR) in such cases. https://www.rfc-editor.org/rfc/rfc7540#section-8.1
         // Some other http2 implementation may interpret other error code as fatal if not respected (i.e: nginx https://trac.nginx.org/nginx/ticket/2376)
-        let reason = if counts.peer().is_server()
-            && stream.state.is_send_closed()
-            && stream.state.is_recv_streaming()
-        {
-            Reason::NO_ERROR
-        } else {
-            Reason::CANCEL
-        };
+        let reason = stream.cancel_reason.unwrap_or_else(|| {
+            if counts.peer().is_server()
+                && stream.state.is_send_closed()
+                && stream.state.is_recv_streaming()
+            {
+                Reason::NO_ERROR
+            } else {
+                Reason::CANCEL
+            }
+        });
 
         actions
             .send

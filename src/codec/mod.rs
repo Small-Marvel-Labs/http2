@@ -59,6 +59,31 @@ where
 }
 
 impl<T, B> Codec<T, B> {
+    /// Takes the oldest SETTINGS frame sent that the peer has yet to acknowledge.
+    pub(crate) fn take_unacked_settings(&mut self) -> Option<crate::frame::Settings> {
+        self.framed_write().take_unacked_settings()
+    }
+
+    /// Buffers `bytes` as they are, ahead of the frames buffered next.
+    pub(crate) fn buffer_raw(&mut self, bytes: &[u8]) {
+        self.framed_write().buffer_raw(bytes)
+    }
+
+    /// Logs every frame sent but DATA to `log`.
+    pub(crate) fn set_frame_log(&mut self, log: crate::ext::FrameLog) {
+        self.framed_write().set_frame_log(log)
+    }
+
+    /// Logs every frame received but DATA to `log`.
+    pub(crate) fn set_received_frame_log(&mut self, log: crate::ext::FrameLog) {
+        self.inner.set_frame_log(log)
+    }
+
+    /// Records the peer's connection preface into `preface`.
+    pub(crate) fn set_received_preface(&mut self, preface: &crate::ext::ReceivedPreface) {
+        self.inner.set_received_preface(preface)
+    }
+
     /// Updates the max received frame size.
     ///
     /// The change takes effect the next time a frame is decoded. In other

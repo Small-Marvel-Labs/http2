@@ -164,11 +164,11 @@ impl FuzzHpack {
                 encoder.update_max_size(*resize);
             }
 
-            encoder.encode(frame.headers, &mut buf);
+            encoder.encode(frame.headers.into_iter().map(|h| (h, false)), &mut buf);
 
             // Decode the chunk!
             decoder
-                .decode(&mut Cursor::new(&mut buf), |h| {
+                .decode(&mut Cursor::new(&mut buf), |h, _| {
                     let e = expect.remove(0);
                     assert_eq!(h, e);
                     ControlFlow::Continue(())
