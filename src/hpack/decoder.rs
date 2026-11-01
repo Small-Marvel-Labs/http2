@@ -1,4 +1,5 @@
 use super::{Header, header::BytesStr, huffman};
+use crate::ext::{FieldRepresentation, LiteralIndexing};
 use crate::{frame, tracing};
 
 use bytes::{Buf, Bytes, BytesMut};
@@ -17,6 +18,10 @@ pub struct Decoder {
     table: Table,
     buffer: BytesMut,
     table_size: DecoderTableSize,
+    /// The dynamic table size updates decoded since [`Decoder::take_size_updates`], at
+    /// most two kept (see [`push_size_update`]), and how many there were.
+    size_updates: Vec<usize>,
+    size_updates_decoded: usize,
 }
 
 /// SETTINGS_HEADER_TABLE_SIZE state shared by every fragment of one header
@@ -173,7 +178,7 @@ enum TableEntry {
 }
 
 pub(crate) enum DecodedHeader {
-    Header(Header),
+    Header(Header, FieldRepresentation),
     Malformed { len: usize },
 }
 
@@ -181,6 +186,7 @@ struct StringMarker {
     offset: usize,
     len: usize,
     string: Option<Bytes>,
+    huffman: bool,
 }
 
 // ===== impl Decoder =====
@@ -192,7 +198,19 @@ impl Decoder {
             table: Table::new(size),
             buffer: BytesMut::with_capacity(4096),
             table_size: DecoderTableSize::new(size),
+            size_updates: Vec::new(),
+            size_updates_decoded: 0,
         }
+    }
+
+    /// The dynamic table size updates decoded since the last call, in order, more than
+    /// two as the smallest before the last and the last (see [`push_size_update`]), and
+    /// how many were decoded.
+    pub fn take_size_updates(&mut self) -> (Vec<usize>, usize) {
+        (
+            std::mem::take(&mut self.size_updates),
+            std::mem::take(&mut self.size_updates_decoded),
+        )
     }
 
     /// Applies a SETTINGS_HEADER_TABLE_SIZE value acknowledged by the peer.
@@ -211,7 +229,7 @@ impl Decoder {
         F: FnMut(Header) -> ControlFlow<()>,
     {
         self.decode_with_meta(src, |header| match header {
-            DecodedHeader::Header(header) => f(header),
+            DecodedHeader::Header(header, _) => f(header),
             DecodedHeader::Malformed { .. } => ControlFlow::Continue(()),
         })
     }
@@ -228,21 +246,30 @@ impl Decoder {
         );
 
         self.table.set_max_size(new_size);
+        push_size_update(&mut self.size_updates, new_size);
+        self.size_updates_decoded += 1;
 
         Ok(())
     }
 
-    fn decode_indexed(&self, buf: &mut Cursor<&mut BytesMut>) -> Result<TableEntry, DecoderError> {
+    fn decode_indexed(
+        &self,
+        buf: &mut Cursor<&mut BytesMut>,
+    ) -> Result<(usize, TableEntry), DecoderError> {
         let index = decode_int(buf, 7)?;
-        self.table.get(index)
+        Ok((index, self.table.get(index)?))
     }
 
     fn decode_literal(
         &mut self,
         buf: &mut Cursor<&mut BytesMut>,
-        index: bool,
-    ) -> Result<TableEntry, DecoderError> {
-        let prefix = if index { 6 } else { 4 };
+        indexing: LiteralIndexing,
+    ) -> Result<(TableEntry, FieldRepresentation), DecoderError> {
+        let prefix = if indexing == LiteralIndexing::Incremental {
+            6
+        } else {
+            4
+        };
 
         // Extract the table index for the name, or 0 if not indexed
         let table_idx = decode_int(buf, prefix)?;
@@ -253,15 +280,30 @@ impl Decoder {
             let name_marker = self.try_decode_string(buf)?;
             let value_marker = self.try_decode_string(buf)?;
             buf.set_position(old_pos);
+            let representation = FieldRepresentation::Literal {
+                indexing,
+                name_index: None,
+                name_huffman: name_marker.huffman,
+                value_huffman: value_marker.huffman,
+            };
             // Read the name as a literal
             let name = name_marker.consume(buf);
             let value = value_marker.consume(buf);
-            Ok(TableEntry::from_raw(name, value))
+            Ok((TableEntry::from_raw(name, value), representation))
         } else {
             let e = self.table.get(table_idx)?;
-            let value = self.decode_string(buf)?;
+            let old_pos = buf.position();
+            let marker = self.try_decode_string(buf)?;
+            buf.set_position(old_pos);
+            let representation = FieldRepresentation::Literal {
+                indexing,
+                name_index: Some(table_idx),
+                name_huffman: false,
+                value_huffman: marker.huffman,
+            };
+            let value = marker.consume(buf);
 
-            Ok(e.with_value(value))
+            Ok((e.with_value(value), representation))
         }
     }
 
@@ -294,6 +336,7 @@ impl Decoder {
                     offset,
                     len,
                     string: Some(BytesMut::freeze(buf)),
+                    huffman: true,
                 })
             };
 
@@ -305,10 +348,12 @@ impl Decoder {
                 offset,
                 len,
                 string: None,
+                huffman: false,
             })
         }
     }
 
+    #[cfg(test)]
     fn decode_string(&mut self, buf: &mut Cursor<&mut BytesMut>) -> Result<Bytes, DecoderError> {
         let old_pos = buf.position();
         let marker = self.try_decode_string(buf)?;
@@ -349,38 +394,41 @@ impl Decoder {
                 Indexed => {
                     tracing::trace!(rem = src.remaining(), kind = %"Indexed");
                     self.table_size.on_header()?;
-                    let entry = self.decode_indexed(src)?;
+                    let (index, entry) = self.decode_indexed(src)?;
                     consume(src);
-                    if self.emit(entry, &mut f) {
+                    if self.emit(entry, FieldRepresentation::Indexed(index), &mut f) {
                         break;
                     }
                 }
                 LiteralWithIndexing => {
                     tracing::trace!(rem = src.remaining(), kind = %"LiteralWithIndexing");
                     self.table_size.on_header()?;
-                    let entry = self.decode_literal(src, true)?;
+                    let (entry, representation) =
+                        self.decode_literal(src, LiteralIndexing::Incremental)?;
 
                     // Insert the header into the table
                     self.table.insert(entry.clone());
                     consume(src);
 
-                    if self.emit(entry, &mut f) {
+                    if self.emit(entry, representation, &mut f) {
                         break;
                     }
                 }
                 LiteralWithoutIndexing => {
                     tracing::trace!(rem = src.remaining(), kind = %"LiteralWithoutIndexing");
                     self.table_size.on_header()?;
-                    let entry = self.decode_literal(src, false)?;
+                    let (entry, representation) =
+                        self.decode_literal(src, LiteralIndexing::Without)?;
                     consume(src);
-                    if self.emit(entry, &mut f) {
+                    if self.emit(entry, representation, &mut f) {
                         break;
                     }
                 }
                 LiteralNeverIndexed => {
                     tracing::trace!(rem = src.remaining(), kind = %"LiteralNeverIndexed");
                     self.table_size.on_header()?;
-                    let mut entry = self.decode_literal(src, false)?;
+                    let (mut entry, representation) =
+                        self.decode_literal(src, LiteralIndexing::Never)?;
                     consume(src);
 
                     // Preserve the representation when a received field is
@@ -390,7 +438,7 @@ impl Decoder {
                         value.set_sensitive(true);
                     }
 
-                    if self.emit(entry, &mut f) {
+                    if self.emit(entry, representation, &mut f) {
                         break;
                     }
                 }
@@ -413,12 +461,14 @@ impl Decoder {
         Ok(())
     }
 
-    fn emit<F>(&mut self, entry: TableEntry, f: &mut F) -> bool
+    fn emit<F>(&mut self, entry: TableEntry, representation: FieldRepresentation, f: &mut F) -> bool
     where
         F: FnMut(DecodedHeader) -> ControlFlow<()>,
     {
         match entry {
-            TableEntry::Header(header) => f(DecodedHeader::Header(header)).is_break(),
+            TableEntry::Header(header) => {
+                f(DecodedHeader::Header(header, representation)).is_break()
+            }
             TableEntry::Malformed {
                 ref name,
                 ref value,
@@ -619,6 +669,18 @@ impl Representation {
         } else {
             Err(DecoderError::InvalidRepresentation)
         }
+    }
+}
+
+/// Appends `size`, a dynamic table size update, to those `updates` keeps of a header
+/// block's: past two, the smallest before the last and the last, all a decoder takes
+/// from them (RFC 7541 §4.2).
+pub(crate) fn push_size_update(updates: &mut Vec<usize>, size: usize) {
+    if let [smallest, last] = &mut updates[..] {
+        *smallest = (*smallest).min(*last);
+        *last = size;
+    } else {
+        updates.push(size);
     }
 }
 

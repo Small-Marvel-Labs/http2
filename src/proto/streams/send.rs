@@ -1,6 +1,6 @@
 use super::{
     Buffer, BufferStatus, Codec, Config, Counts, Frame, Prioritize, Prioritized, Recv, Store,
-    Stream, StreamId, StreamIdOverflow, WindowSize, store, stream,
+    Stream, StreamId, StreamIdOverflow, WindowSize, store,
 };
 use crate::codec::UserError;
 use crate::frame::{self, Reason};
@@ -61,6 +61,38 @@ impl Send {
         }
     }
 
+    /// The newest stream whose HEADERS went out.
+    pub fn headers_sent(&self) -> StreamId {
+        self.prioritize.headers_sent()
+    }
+
+    /// Calls `sent` once nothing `stream` queued is still to go (see `SendStream::on_sent`).
+    pub fn on_sent(
+        &mut self,
+        sent: Box<dyn FnOnce() + std::marker::Send>,
+        stream: &mut store::Ptr,
+        task: &mut Option<Waker>,
+    ) {
+        stream.on_sent = Some(sent);
+        self.prioritize.queue_sent(stream, task);
+    }
+
+    /// The peer's relayed SETTINGS frames the HEADERS written last acknowledged (see
+    /// `Prioritize::take_relayed_acked`).
+    pub(crate) fn take_relayed_acked(&mut self) -> Vec<frame::Settings> {
+        self.prioritize.take_relayed_acked()
+    }
+
+    /// Calls the `on_sent` callbacks held until the codec flushed what it took.
+    pub(crate) fn run_flushed(&mut self) {
+        self.prioritize.run_flushed();
+    }
+
+    /// The flow-controlled octets of the DATA frames sent so far.
+    pub fn data_sent(&self) -> u64 {
+        self.prioritize.data_sent()
+    }
+
     /// Returns the initial send window size
     pub fn init_window_sz(&self) -> WindowSize {
         self.init_window_sz
@@ -78,7 +110,7 @@ impl Send {
         Ok(stream_id)
     }
 
-    fn check_headers(fields: &http::HeaderMap) -> Result<(), UserError> {
+    pub(super) fn check_headers(fields: &http::HeaderMap) -> Result<(), UserError> {
         // 8.1.2.2. Connection-Specific Header Fields
         if fields.contains_key(http::header::CONNECTION)
             || fields.contains_key(http::header::TRANSFER_ENCODING)
@@ -166,6 +198,20 @@ impl Send {
         Ok(())
     }
 
+    /// Queues frames on the stream after those already queued.
+    pub fn queue_frames<B>(
+        &mut self,
+        frames: Vec<Frame<B>>,
+        buffer: &mut Buffer<Frame<B>>,
+        stream: &mut store::Ptr,
+        task: &mut Option<Waker>,
+    ) {
+        for frame in frames {
+            tracing::trace!("queue_frame; frame={:?}", frame);
+            self.prioritize.queue_frame(frame, buffer, stream, task);
+        }
+    }
+
     /// Send interim informational headers (1xx responses) without changing stream state.
     /// This allows multiple interim informational responses to be sent before the final response.
     pub fn send_interim_informational_headers<B>(
@@ -244,7 +290,7 @@ impl Send {
         // Transition the state to reset no matter what.
         stream.set_reset(reason, initiator);
 
-        if stream.initial_window == Some(stream::InitialWindow::Pending) {
+        if stream.discards_unopened() {
             // No request bytes have entered the codec. Leave the peer's stream
             // idle instead of opening it just to cancel it (RFC 9113 §5.1).
             // https://www.rfc-editor.org/rfc/rfc9113.html#section-5.1
@@ -273,23 +319,36 @@ impl Send {
         // idle stream. HTTP/2 forbids that: §5.1 allows only HEADERS/PRIORITY
         // on idle streams and §6.4 says RST_STREAM on idle is a PROTOCOL_ERROR.
         // Keep the queued HEADERS so the stream opens, then send the reset
-        // immediately after.
+        // immediately after. A stream taken off `pending_open` whose HEADERS didn't go out
+        // yet is no different (nor are the frames leading them, which aren't its own).
         // https://www.rfc-editor.org/rfc/rfc9113.html#section-5.1
-        let headers = if stream.is_pending_open {
-            stream.pending_send.pop_front(buffer)
-        } else {
-            None
-        };
+        let headers_queued = stream.is_pending_open
+            || (counts.peer().is_local_init(stream.id)
+                && stream.id > self.prioritize.headers_sent());
+        // A reset relayed from the request's client (see `Control::cancel_with`) goes after
+        // the DATA queued before it as far as that goes at once (all of it for NO_ERROR),
+        // the client having sent it first; the rest is dropped (see `Prioritize::pop_frame`).
+        let flushes = initiator == Initiator::User && stream.cancel_reason == Some(reason);
+        if !flushes {
+            // The HEADERS and the frames following them stay (see `Stream::following`).
+            let kept: Vec<_> = if headers_queued {
+                (0..=stream.following)
+                    .map_while(|_| stream.pending_send.pop_front(buffer))
+                    .collect()
+            } else {
+                Vec::new()
+            };
 
-        // Drop everything else, including DATA that flow control could hold
-        // ahead of the reset indefinitely.
-        //
-        // Note that we don't call `self.recv_err` because we want to enqueue
-        // the reset frame before transitioning the stream inside
-        // `reclaim_all_capacity`.
-        self.prioritize.clear_queue(buffer, stream);
-        if let Some(headers) = headers {
-            stream.pending_send.push_front(buffer, headers);
+            // Drop everything else, including DATA that flow control could hold
+            // ahead of the reset indefinitely.
+            //
+            // Note that we don't call `self.recv_err` because we want to enqueue
+            // the reset frame before transitioning the stream inside
+            // `reclaim_all_capacity`.
+            self.prioritize.clear_queue(buffer, stream);
+            for frame in kept.into_iter().rev() {
+                stream.pending_send.push_front(buffer, frame);
+            }
         }
 
         let frame = frame::Reset::new(stream.id, reason);
@@ -297,7 +356,11 @@ impl Send {
         tracing::trace!("send_reset -- queueing; frame={:?}", frame);
         self.prioritize
             .queue_frame(frame.into(), buffer, stream, task);
-        self.prioritize.reclaim_all_capacity(stream, counts);
+        if flushes {
+            self.prioritize.reserve_capacity(0, stream, counts);
+        } else {
+            self.prioritize.reclaim_all_capacity(stream, counts);
+        }
     }
 
     pub fn schedule_implicit_reset(
@@ -316,7 +379,7 @@ impl Send {
 
         self.prioritize.reclaim_reserved_capacity(stream, counts);
         self.prioritize.schedule_send(stream, task);
-        if stream.initial_window == Some(stream::InitialWindow::Pending) {
+        if stream.discards_unopened() {
             // Unopened requests can now be discarded without a stream slot.
             if let Some(task) = task.take() {
                 task.wake();

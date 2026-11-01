@@ -1,4 +1,5 @@
 use crate::codec::UserError;
+use crate::ext::HeaderOrder;
 use crate::frame::{self, Reason};
 use crate::proto::{self, PingPayload, WindowSize};
 
@@ -342,7 +343,19 @@ impl<B: Buf> SendStream<B> {
     /// Sending trailers implicitly closes the send stream. Once the send stream
     /// is closed, no more data can be sent.
     pub fn send_trailers(&mut self, trailers: HeaderMap) -> Result<(), crate::Error> {
-        self.inner.send_trailers(trailers).map_err(Into::into)
+        self.send_trailers_with_order(trailers, HeaderOrder::default())
+    }
+
+    /// Sends trailers to the remote peer with their fields in `order`, as a message
+    /// carrying a [`HeaderOrder`] is sent.
+    pub fn send_trailers_with_order(
+        &mut self,
+        trailers: HeaderMap,
+        order: HeaderOrder,
+    ) -> Result<(), crate::Error> {
+        self.inner
+            .send_trailers(trailers, order)
+            .map_err(Into::into)
     }
 
     /// Resets the stream.
@@ -354,6 +367,27 @@ impl<B: Buf> SendStream<B> {
     /// [`Error`]: struct.Error.html
     pub fn send_reset(&mut self, reason: Reason) {
         self.inner.send_reset(reason)
+    }
+
+    /// Resets the stream as [`send_reset`](Self::send_reset) does, but after the DATA it
+    /// queued, as far as that goes at once (all of it for `NO_ERROR`), as a reset relayed
+    /// from the request's client goes (see [`Control::cancel_with`]): for a body that
+    /// failed after what it sent, which the peer still gets. Once its streams end with the
+    /// connection (see [`Control::end_streams_with_connection`]), only one its client reset
+    /// is.
+    ///
+    /// [`Control::cancel_with`]: crate::client::Control::cancel_with
+    /// [`Control::end_streams_with_connection`]: crate::client::Control::end_streams_with_connection
+    pub fn send_reset_after_data(&mut self, reason: Reason) {
+        self.inner.send_reset_after_data(reason)
+    }
+
+    /// Calls `sent` once nothing the stream queued is still to go: once the last of it was
+    /// written and flushed to the connection's transport, or dropped as the stream was reset;
+    /// should the connection go first, `sent` is dropped uncalled. It is called with the
+    /// connection's state locked, so it must not use the connection.
+    pub fn on_sent(&mut self, sent: impl FnOnce() + Send + 'static) {
+        self.inner.on_sent(Box::new(sent))
     }
 
     /// Polls to be notified when the client resets this stream.
@@ -446,8 +480,18 @@ impl RecvStream {
         &mut self,
         cx: &mut Context,
     ) -> Poll<Result<Option<HeaderMap>, crate::Error>> {
+        self.poll_trailers_with_order(cx)
+            .map_ok(|trailers| trailers.map(|(map, _)| map))
+    }
+
+    /// Polls for trailers and their fields' names in the order the trailer block carries
+    /// them, repeats included.
+    pub fn poll_trailers_with_order(
+        &mut self,
+        cx: &mut Context,
+    ) -> Poll<Result<Option<(HeaderMap, HeaderOrder)>, crate::Error>> {
         match ready!(self.inner.inner.poll_trailers(cx)) {
-            Some(Ok(map)) => Poll::Ready(Ok(Some(map))),
+            Some(Ok(trailers)) => Poll::Ready(Ok(Some(trailers))),
             Some(Err(e)) => Poll::Ready(Err(e.into())),
             None => Poll::Ready(Ok(None)),
         }

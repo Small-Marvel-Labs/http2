@@ -59,6 +59,12 @@ pub enum UserError {
     /// A `HEADERS` priority depends on an undeclared stream or on the
     /// request's own stream.
     InvalidHeadersDependency,
+    /// A WINDOW_UPDATE increment is zero or would overflow the window.
+    InvalidWindowUpdate,
+
+    /// Tries to send an extended CONNECT (`:protocol`) to a peer whose SETTINGS didn't
+    /// enable it (RFC 8441 §3).
+    PeerDisabledExtendedConnect,
 }
 
 // ===== impl SendError =====
@@ -110,6 +116,10 @@ impl fmt::Display for UserError {
             InvalidInformationalStatusCode => "invalid informational status code",
             InvalidInitialStreamWindowSize => "invalid initial stream window size",
             InvalidHeadersDependency => "invalid HEADERS priority dependency",
+            InvalidWindowUpdate => "invalid WINDOW_UPDATE increment",
+            PeerDisabledExtendedConnect => {
+                "sending an extended CONNECT to a peer whose SETTINGS didn't enable it"
+            }
         })
     }
 }

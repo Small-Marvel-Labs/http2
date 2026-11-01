@@ -1,9 +1,11 @@
 use crate::codec::UserError;
 use crate::codec::UserError::*;
-use crate::frame::{self, Frame, FrameSize};
+use crate::ext::{FrameLog, LoggedFrame};
+use crate::frame::{self, Frame, FrameSize, StreamDependency};
 use crate::{hpack, tracing};
 
 use bytes::{Buf, BufMut, BytesMut};
+use std::collections::VecDeque;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -73,6 +75,13 @@ struct Encoder<B> {
 
     /// Min buffer required to attempt to write a frame
     min_buffer_capacity: usize,
+
+    /// Logs the frames sent, when recording them.
+    frame_log: Option<FrameLog>,
+
+    /// The SETTINGS frames sent (a request's leading ones included) that the peer has
+    /// yet to acknowledge, oldest first.
+    unacked_settings: VecDeque<frame::Settings>,
 }
 
 /// When each frame takes a write of its own.
@@ -166,6 +175,8 @@ where
                 max_write_buffer_size: DEFAULT_MAX_WRITE_BUFFER_SIZE,
                 chain_threshold,
                 min_buffer_capacity: chain_threshold + frame::HEADER_LEN,
+                frame_log: None,
+                unacked_settings: VecDeque::new(),
             },
             read_activity: false,
         }
@@ -344,7 +355,7 @@ where
         }
     }
 
-    fn buffer(&mut self, item: Frame<B>) -> Result<(), UserError> {
+    fn buffer(&mut self, mut item: Frame<B>) -> Result<(), UserError> {
         // Ensure that we have enough capacity to accept the write. A frame
         // may follow another before the write, as a preface PING precedes
         // DATA; with one frame per write only DATA may, and it goes alone
@@ -357,14 +368,53 @@ where
         );
         let _span = tracing::trace_span!("FramedWrite::buffer", frame = ?item);
 
+        // A frame of a type HTTP/2 doesn't define larger than the peer takes can't go
+        // (RFC 9113 §4.2): it goes nowhere. Those leading a HEADERS frame go after a
+        // relayed SETTINGS acknowledgement among them applies.
+        match &mut item {
+            Frame::Unknown(v) if v.payload().len() > self.max_frame_size() => {
+                tracing::debug!(len = v.payload().len(), "unknown frame over max frame size");
+                return Ok(());
+            }
+            Frame::Headers(v) => {
+                let mut max = self.max_frame_size();
+                let leading = v
+                    .take_leading()
+                    .into_iter()
+                    .filter(|frame| match frame {
+                        frame::Leading::Unknown(f) if f.payload().len() > max => {
+                            tracing::debug!(
+                                len = f.payload().len(),
+                                "unknown frame over max frame size"
+                            );
+                            false
+                        }
+                        frame::Leading::RelayedAck(settings) => {
+                            if let Some(val) = settings.max_frame_size() {
+                                max = val as usize;
+                            }
+                            true
+                        }
+                        _ => true,
+                    })
+                    .collect();
+                v.set_leading(leading);
+            }
+            _ => {}
+        }
+
         tracing::debug!(frame = ?item, "send");
+
+        if let Some(log) = &self.frame_log {
+            log_frame(log, &item);
+        }
 
         match item {
             Frame::Data(mut v) => {
                 // Ensure that the payload is not greater than the max frame.
                 let len = v.payload().remaining();
 
-                if len > self.max_frame_size() {
+                if len + v.padding_len() > self.max_frame_size() {
                     return Err(PayloadTooBig);
                 }
 
@@ -375,9 +425,10 @@ where
 
                 // Otherwise a frame that fits is copied, so frames of many
                 // streams share one write
-                let copied = self.coalesces() && frame::HEADER_LEN + len <= self.room();
+                let copied =
+                    self.coalesces() && frame::HEADER_LEN + len + v.padding_len() <= self.room();
 
-                if !copied && (len >= self.chain_threshold || alone) {
+                if !copied && (len >= self.chain_threshold || alone) && v.padding_len() == 0 {
                     let head = v.head();
                     let at = self.buf.get_ref().len();
 
@@ -414,7 +465,27 @@ where
                     self.last_data_frame = Some(v);
                 }
             }
-            Frame::Headers(v) => {
+            Frame::Headers(mut v) => {
+                for frame in v.take_leading() {
+                    frame.encode(self.buf.get_mut());
+                    match frame {
+                        frame::Leading::Settings(settings) if !settings.is_ack() => {
+                            self.unacked_settings.push_back(settings);
+                        }
+                        frame::Leading::RelayedAck(settings) => {
+                            if let Some(val) = settings.header_table_size() {
+                                if let Some(lowest) = settings.lowest_header_table_size() {
+                                    self.hpack.update_max_size(lowest as usize);
+                                }
+                                self.hpack.update_max_size(val as usize);
+                            }
+                            if let Some(val) = settings.max_frame_size() {
+                                self.max_frame_size = val;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 let mut buf = limited_write_buf!(self);
                 let mut continuation = v.encode(&mut self.hpack, &mut buf);
 
@@ -439,6 +510,9 @@ where
             Frame::Settings(v) => {
                 v.encode(self.buf.get_mut());
                 tracing::trace!(rem = self.buf.remaining(), "encoded settings");
+                if !v.is_ack() {
+                    self.unacked_settings.push_back(v);
+                }
             }
             Frame::GoAway(v) => {
                 v.encode(self.buf.get_mut());
@@ -460,6 +534,10 @@ where
             Frame::Reset(v) => {
                 v.encode(self.buf.get_mut());
                 tracing::trace!(rem = self.buf.remaining(), "encoded reset");
+            }
+            Frame::Unknown(v) => {
+                v.encode(self.buf.get_mut());
+                tracing::trace!(rem = self.buf.remaining(), "encoded unknown frame");
             }
         }
 
@@ -566,7 +644,106 @@ impl<B> Encoder<B> {
     }
 }
 
+/// Logs a frame about to be encoded, but DATA, as it goes on the wire.
+fn log_frame<B>(log: &FrameLog, frame: &Frame<B>) {
+    let logged = match frame {
+        Frame::Settings(f) => LoggedFrame::Settings {
+            ack: f.is_ack(),
+            params: f.params(),
+        },
+        Frame::WindowUpdate(f) => LoggedFrame::WindowUpdate {
+            stream_id: f.stream_id().into(),
+            increment: f.size_increment(),
+        },
+        Frame::Priority(f) => LoggedFrame::Priority {
+            stream_id: f.stream_id().into(),
+            priority: f.dependency().to_ext(),
+        },
+        Frame::Headers(f) => {
+            for frame in f.leading() {
+                log.push(match frame {
+                    frame::Leading::Priority(f) => LoggedFrame::Priority {
+                        stream_id: f.stream_id().into(),
+                        priority: f.dependency().to_ext(),
+                    },
+                    frame::Leading::WindowUpdate(f) => LoggedFrame::WindowUpdate {
+                        stream_id: f.stream_id().into(),
+                        increment: f.size_increment(),
+                    },
+                    frame::Leading::Settings(f) => LoggedFrame::Settings {
+                        ack: f.is_ack(),
+                        params: f.params(),
+                    },
+                    frame::Leading::RelayedAck(_) => LoggedFrame::Settings {
+                        ack: true,
+                        params: Vec::new(),
+                    },
+                    frame::Leading::Ping(f) => LoggedFrame::Ping {
+                        ack: f.is_ack(),
+                        payload: *f.payload(),
+                    },
+                    frame::Leading::Unknown(f) => unknown_frame(f),
+                    frame::Leading::GoAway(f) => LoggedFrame::GoAway {
+                        last_stream_id: f.last_stream_id().into(),
+                        error_code: f.reason().into(),
+                        debug_data: f.debug_data().clone(),
+                    },
+                    // DATA isn't logged.
+                    frame::Leading::EmptyData(..) => continue,
+                });
+            }
+            LoggedFrame::Headers {
+                stream_id: f.stream_id().into(),
+                end_stream: f.is_end_stream(),
+                priority: f.stream_dep().map(StreamDependency::to_ext),
+                pseudo_order: f.encoded_pseudo_order(),
+            }
+        }
+        Frame::Ping(f) => LoggedFrame::Ping {
+            ack: f.is_ack(),
+            payload: *f.payload(),
+        },
+        Frame::Reset(f) => LoggedFrame::Reset {
+            stream_id: f.stream_id().into(),
+            error_code: f.reason().into(),
+        },
+        Frame::GoAway(f) => LoggedFrame::GoAway {
+            last_stream_id: f.last_stream_id().into(),
+            error_code: f.reason().into(),
+            debug_data: f.debug_data().clone(),
+        },
+        Frame::Unknown(f) => unknown_frame(f),
+        Frame::Data(_) | Frame::PushPromise(_) => return,
+    };
+    log.push(logged);
+}
+
+fn unknown_frame(frame: &frame::Unknown) -> LoggedFrame {
+    LoggedFrame::Unknown {
+        kind: frame.kind(),
+        flags: frame.flags(),
+        stream_id: frame.stream_id(),
+        length: frame.payload().len() as u32,
+        payload: frame.payload().clone(),
+    }
+}
+
 impl<T, B> FramedWrite<T, B> {
+    /// Takes the oldest SETTINGS frame sent that the peer has yet to acknowledge, which
+    /// its next acknowledgement is for.
+    pub fn take_unacked_settings(&mut self) -> Option<frame::Settings> {
+        self.encoder.unacked_settings.pop_front()
+    }
+
+    /// Whether a SETTINGS frame of the connection's own (see `frame::Settings::set_own`)
+    /// awaits the peer's acknowledgement.
+    pub fn awaits_own_settings_ack(&self) -> bool {
+        self.encoder
+            .unacked_settings
+            .iter()
+            .any(frame::Settings::is_own)
+    }
+
     /// Returns the max frame size that can be sent
     pub fn max_frame_size(&self) -> usize {
         self.encoder.max_frame_size()
@@ -642,6 +819,11 @@ impl<T, B> FramedWrite<T, B> {
     /// Set the peer's header table size.
     pub fn set_header_table_size(&mut self, val: usize) {
         self.encoder.hpack.update_max_size(val);
+    }
+
+    /// Logs every frame sent but DATA to `log`.
+    pub fn set_frame_log(&mut self, log: FrameLog) {
+        self.encoder.frame_log = Some(log);
     }
 
     /// Retrieve the last data frame that has been sent

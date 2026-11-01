@@ -1,5 +1,7 @@
-use super::{StreamDependency, StreamId, WindowUpdate, util};
-use crate::ext::Protocol;
+use super::{
+    Data, GoAway, Ping, Priority, Settings, StreamDependency, StreamId, Unknown, WindowUpdate, util,
+};
+use crate::ext::{EncodedField, HeaderBlockEncoding, HeaderOrder, Protocol, PseudoHeader};
 use crate::frame::{Error, Frame, Head, Kind};
 use crate::hpack::{self, BytesStr};
 use crate::tracing;
@@ -7,9 +9,10 @@ use crate::tracing;
 use http::header::{self, HeaderName, HeaderValue};
 use http::{HeaderMap, Method, Request, StatusCode, Uri, uri};
 
-use bytes::{Buf, BufMut, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use smallvec::SmallVec;
 
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::Cursor;
 use std::num::NonZeroU32;
@@ -39,6 +42,45 @@ pub struct Headers {
     /// Client-only one-shot companion encoded as a separate frame after the
     /// complete initial request header block.
     initial_stream_window_update: Option<NonZeroU32>,
+    /// Frames to send right ahead of this one
+    leading: Vec<Leading>,
+}
+
+/// A frame sent right ahead of a HEADERS frame, encoded with it so that no other
+/// stream's frames come between.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Leading {
+    Priority(Priority),
+    WindowUpdate(WindowUpdate),
+    Settings(Settings),
+    Ping(Ping),
+    Unknown(Unknown),
+    GoAway(GoAway),
+    /// The acknowledgement of the peer's relayed SETTINGS frame given, which applies to the
+    /// frames after it (the HEADERS included) as it goes out.
+    RelayedAck(Settings),
+    /// An empty DATA frame on this stream, padded by this pad length when given, ahead of
+    /// its trailers.
+    EmptyData(StreamId, Option<u8>),
+}
+
+impl Leading {
+    pub(crate) fn encode(&self, dst: &mut BytesMut) {
+        match self {
+            Self::Priority(frame) => frame.encode(dst),
+            Self::WindowUpdate(frame) => frame.encode(dst),
+            Self::Settings(frame) => frame.encode(dst),
+            Self::Ping(frame) => frame.encode(dst),
+            Self::Unknown(frame) => frame.encode(dst),
+            Self::GoAway(frame) => frame.encode(dst),
+            Self::RelayedAck(_) => Settings::ack().encode(dst),
+            Self::EmptyData(stream_id, padding) => {
+                let mut frame = Data::new(*stream_id, Bytes::new());
+                frame.set_padding(*padding);
+                frame.encode_chunk(dst);
+            }
+        }
+    }
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -89,6 +131,9 @@ pub struct Pseudo {
 
     // Pseudo order
     pub order: PseudoOrder,
+
+    // Pseudo-header fields sent as never-indexed literals
+    pub never_indexed: Vec<PseudoId>,
 }
 
 define_enum_with_values! {
@@ -210,10 +255,13 @@ pub struct Iter {
     fields: header::IntoIter<HeaderValue>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 struct HeaderBlock {
     /// The decoded header fields
     fields: HeaderMap,
+
+    /// The header fields' names in block order, as decoded or to encode them in
+    order: HeaderOrder,
 
     /// Set to true if decoding went over the max header list size.
     is_over_size: bool,
@@ -230,11 +278,34 @@ struct HeaderBlock {
     /// Set when a decoded field makes the HTTP message malformed. HPACK
     /// decoding still continues so the connection-level table stays in sync.
     is_malformed: bool,
+
+    /// How to encode it, when it goes as a recorded block went (see
+    /// [`HeaderBlockEncoding`])
+    encoding: Option<Box<HeaderBlockEncoding>>,
+
+    /// How the block went on the wire, as decoded
+    received: HeaderBlockEncoding,
 }
+
+// Frames compare by their fields, as a `HeaderMap` does, whatever order they came in.
+impl PartialEq for HeaderBlock {
+    fn eq(&self, other: &Self) -> bool {
+        self.fields == other.fields
+            && self.decoded_size == other.decoded_size
+            && self.is_over_size == other.is_over_size
+            && self.pseudo == other.pseudo
+    }
+}
+
+impl Eq for HeaderBlock {}
 
 #[derive(Debug)]
 struct EncodingHeaderBlock {
     hpack: BytesMut,
+    /// The HEADERS frame's pad length, to pad it with.
+    padding: Option<u8>,
+    /// The lengths of the fragments still to send, the room in each frame aside.
+    fragments: VecDeque<usize>,
 }
 
 const END_STREAM: u8 = 0x1;
@@ -254,12 +325,16 @@ impl Headers {
             header_block: HeaderBlock {
                 decoded_size: calculate_header_list_size(&pseudo, &fields),
                 fields,
+                order: HeaderOrder::default(),
                 is_over_size: false,
+                encoding: None,
+                received: HeaderBlockEncoding::default(),
                 pseudo,
                 is_malformed: false,
             },
             flags: HeadersFlag::default(),
             initial_stream_window_update: None,
+            leading: Vec::new(),
         }
     }
 
@@ -273,13 +348,17 @@ impl Headers {
             stream_dep: None,
             header_block: HeaderBlock {
                 fields,
+                order: HeaderOrder::default(),
                 is_over_size: false,
+                encoding: None,
+                received: HeaderBlockEncoding::default(),
                 pseudo: Pseudo::default(),
                 decoded_size,
                 is_malformed: false,
             },
             flags,
             initial_stream_window_update: None,
+            leading: Vec::new(),
         }
     }
 
@@ -345,13 +424,21 @@ impl Headers {
             stream_dep,
             header_block: HeaderBlock {
                 fields: HeaderMap::with_capacity(capacity),
+                order: HeaderOrder::default(),
                 is_over_size: false,
+                encoding: None,
+                received: HeaderBlockEncoding {
+                    padding: flags.is_padded().then_some(pad as u8),
+                    fragments: vec![src.len()],
+                    ..HeaderBlockEncoding::default()
+                },
                 pseudo: Pseudo::default(),
                 decoded_size: 0,
                 is_malformed,
             },
             flags,
             initial_stream_window_update: None,
+            leading: Vec::new(),
         };
 
         Ok((headers, src))
@@ -394,6 +481,36 @@ impl Headers {
         (self.header_block.pseudo, self.header_block.fields)
     }
 
+    /// Takes the decoded header fields' names in block order.
+    pub(crate) fn take_header_order(&mut self) -> HeaderOrder {
+        std::mem::take(&mut self.header_block.order)
+    }
+
+    /// Encodes the header fields in `order`.
+    pub(crate) fn set_header_order(&mut self, order: HeaderOrder) {
+        self.header_block.order = order;
+    }
+
+    /// Encodes the pseudo-header fields `never_indexed` lists as never-indexed literals.
+    pub(crate) fn set_never_indexed(&mut self, never_indexed: Vec<PseudoId>) {
+        self.header_block.pseudo.never_indexed = never_indexed;
+    }
+
+    /// Encodes the block, and lays it out in frames, as `encoding` says.
+    pub(crate) fn set_encoding(&mut self, encoding: HeaderBlockEncoding) {
+        self.header_block.encoding = Some(Box::new(encoding));
+    }
+
+    /// Notes a CONTINUATION frame's fragment of `len` octets of the block.
+    pub(crate) fn push_fragment(&mut self, len: usize) {
+        self.header_block.received.fragments.push(len);
+    }
+
+    /// Takes how the block went on the wire, as decoded.
+    pub(crate) fn take_received_encoding(&mut self) -> HeaderBlockEncoding {
+        std::mem::take(&mut self.header_block.received)
+    }
+
     #[cfg(feature = "unstable")]
     pub fn pseudo_mut(&mut self) -> &mut Pseudo {
         &mut self.header_block.pseudo
@@ -428,6 +545,40 @@ impl Headers {
         self.stream_dep = Some(stream_dep);
     }
 
+    pub(crate) fn stream_dep(&self) -> Option<StreamDependency> {
+        self.stream_dep
+    }
+
+    /// Sends `frames` right ahead of this frame.
+    pub(crate) fn set_leading(&mut self, frames: Vec<Leading>) {
+        self.leading = frames;
+    }
+
+    pub(crate) fn leading(&self) -> &[Leading] {
+        &self.leading
+    }
+
+    pub(crate) fn take_leading(&mut self) -> Vec<Leading> {
+        std::mem::take(&mut self.leading)
+    }
+
+    /// The pseudo-header fields `encode` writes, in order.
+    pub(crate) fn encoded_pseudo_order(&self) -> Vec<PseudoHeader> {
+        let pseudo = &self.header_block.pseudo;
+        pseudo
+            .order
+            .into_iter()
+            .filter_map(|id| match id {
+                PseudoId::Method => pseudo.method.as_ref().map(|_| PseudoHeader::Method),
+                PseudoId::Scheme => pseudo.scheme.as_ref().map(|_| PseudoHeader::Scheme),
+                PseudoId::Authority => pseudo.authority.as_ref().map(|_| PseudoHeader::Authority),
+                PseudoId::Path => pseudo.path.as_ref().map(|_| PseudoHeader::Path),
+                PseudoId::Protocol => pseudo.protocol.as_ref().map(|_| PseudoHeader::Protocol),
+                PseudoId::Status => pseudo.status.as_ref().map(|_| PseudoHeader::Status),
+            })
+            .collect()
+    }
+
     /// Whether it has status 1xx
     pub(crate) fn is_informational(&self) -> bool {
         self.header_block.pseudo.is_informational()
@@ -454,15 +605,14 @@ impl Headers {
 
         let initial_stream_window_update = self.initial_stream_window_update.take();
 
-        let continuation =
-            self.header_block
-                .into_encoding(encoder)
-                .encode(&head, dst, Some(encoder), |dst| {
-                    if let Some(ref stream_dep) = self.stream_dep {
-                        // write 5 bytes for the stream dependency
-                        stream_dep.encode(dst);
-                    }
-                });
+        let mut encoding = self.header_block.into_encoding(encoder);
+        let padding = encoding.padding.take();
+        let continuation = encoding.encode(&head, dst, Some(encoder), padding, |dst| {
+            if let Some(ref stream_dep) = self.stream_dep {
+                // write 5 bytes for the stream dependency
+                stream_dep.encode(dst);
+            }
+        });
 
         match continuation {
             Some(mut continuation) => {
@@ -512,6 +662,10 @@ impl fmt::Debug for Headers {
 
         if let Some(ref dep) = self.stream_dep {
             builder.field("stream_dep", dep);
+        }
+
+        if !self.leading.is_empty() {
+            builder.field("leading", &self.leading);
         }
 
         // `fields` and `pseudo` purposefully not included
@@ -564,7 +718,10 @@ impl PushPromise {
             header_block: HeaderBlock {
                 decoded_size: calculate_header_list_size(&pseudo, &fields),
                 fields,
+                order: HeaderOrder::default(),
                 is_over_size: false,
+                encoding: None,
+                received: HeaderBlockEncoding::default(),
                 pseudo,
                 is_malformed: false,
             },
@@ -655,7 +812,14 @@ impl PushPromise {
             flags,
             header_block: HeaderBlock {
                 fields: HeaderMap::with_capacity(capacity),
+                order: HeaderOrder::default(),
                 is_over_size: false,
+                encoding: None,
+                received: HeaderBlockEncoding {
+                    padding: flags.is_padded().then_some(pad as u8),
+                    fragments: vec![src.len()],
+                    ..HeaderBlockEncoding::default()
+                },
                 pseudo: Pseudo::default(),
                 decoded_size: 0,
                 is_malformed: false,
@@ -695,6 +859,21 @@ impl PushPromise {
         self.header_block.is_over_size
     }
 
+    /// Takes the decoded header fields' names in block order.
+    pub(crate) fn take_header_order(&mut self) -> HeaderOrder {
+        std::mem::take(&mut self.header_block.order)
+    }
+
+    /// Notes a CONTINUATION frame's fragment of `len` octets of the block.
+    pub(crate) fn push_fragment(&mut self, len: usize) {
+        self.header_block.received.fragments.push(len);
+    }
+
+    /// Takes how the block went on the wire, as decoded.
+    pub(crate) fn take_received_encoding(&mut self) -> HeaderBlockEncoding {
+        std::mem::take(&mut self.header_block.received)
+    }
+
     pub fn encode(
         self,
         encoder: &mut hpack::Encoder,
@@ -708,7 +887,7 @@ impl PushPromise {
 
         self.header_block
             .into_encoding(encoder)
-            .encode(&head, dst, Some(encoder), |dst| {
+            .encode(&head, dst, Some(encoder), None, |dst| {
                 dst.put_u32(promised_id.into());
             })
     }
@@ -755,7 +934,7 @@ impl Continuation {
         // Get the CONTINUATION frame head
         let head = self.head();
         let initial_stream_window_update = self.initial_stream_window_update;
-        let continuation = self.header_block.encode(&head, dst, None, |_| {});
+        let continuation = self.header_block.encode(&head, dst, None, None, |_| {});
 
         match continuation {
             Some(mut continuation) => {
@@ -826,6 +1005,7 @@ impl Pseudo {
             protocol,
             status: None,
             order: Default::default(),
+            never_indexed: Vec::new(),
         };
 
         // If the URI includes a scheme component, add it to the pseudo headers
@@ -851,6 +1031,7 @@ impl Pseudo {
             protocol: None,
             status: Some(status),
             order: Default::default(),
+            never_indexed: Vec::new(),
         }
     }
 
@@ -890,11 +1071,14 @@ impl Pseudo {
 // ===== impl EncodingHeaderBlock =====
 
 impl EncodingHeaderBlock {
+    /// Encodes a frame of `head` carrying the next fragment, padded by `padding` when the
+    /// frame has room for it, `f` writing what comes before the fragment.
     fn encode<F>(
         mut self,
         head: &Head,
         dst: &mut EncodeBuf<'_>,
         encoder: Option<&mut hpack::Encoder>,
+        padding: Option<u8>,
         f: F,
     ) -> Option<Continuation>
     where
@@ -909,11 +1093,26 @@ impl EncodingHeaderBlock {
 
         let payload_pos = dst.get_ref().len();
 
+        // Its length, ahead of the priority fields, which take at most 5 octets.
+        let padding = padding.filter(|&pad| usize::from(pad) + 6 <= dst.remaining_mut());
+        if let Some(pad) = padding {
+            dst.put_u8(pad);
+            dst.get_mut()[head_pos + 4] |= PADDED;
+        }
+        let pad = padding.map_or(0, usize::from);
+
         f(dst);
 
         // Now, encode the header payload
-        let continuation = if self.hpack.len() > dst.remaining_mut() {
-            let head_part = self.hpack.split_to(dst.remaining_mut());
+        let room = dst.remaining_mut() - pad;
+        // The last recorded fragment takes the rest of a block re-encoded longer.
+        let len = match self.fragments.pop_front() {
+            Some(len) if !self.fragments.is_empty() => len.min(room),
+            _ => room,
+        };
+        // A block that fits goes on in the fragments recorded after it, empty past its end.
+        let continuation = if self.hpack.len() > len || !self.fragments.is_empty() {
+            let head_part = self.hpack.split_to(len.min(self.hpack.len()));
             dst.put_slice(&head_part);
 
             Some(Continuation {
@@ -931,6 +1130,7 @@ impl EncodingHeaderBlock {
 
             None
         };
+        dst.put_bytes(0, pad);
 
         // Compute the header block length
         let payload_len = (dst.get_ref().len() - payload_pos) as u64;
@@ -955,42 +1155,44 @@ impl EncodingHeaderBlock {
 // ===== impl Iter =====
 
 impl Iterator for Iter {
-    type Item = hpack::Header<Option<HeaderName>>;
+    /// A header, and whether it goes as a never-indexed literal.
+    type Item = (hpack::Header<Option<HeaderName>>, bool);
 
     fn next(&mut self) -> Option<Self::Item> {
         use crate::hpack::Header::*;
 
         if let Some(ref mut pseudo) = self.pseudo {
             for pseudo_type in &pseudo.order {
+                let never_indexed = pseudo.never_indexed.contains(pseudo_type);
                 match pseudo_type {
                     PseudoId::Method => {
                         if let Some(method) = pseudo.method.take() {
-                            return Some(Method(method));
+                            return Some((Method(method), never_indexed));
                         }
                     }
                     PseudoId::Scheme => {
                         if let Some(scheme) = pseudo.scheme.take() {
-                            return Some(Scheme(scheme));
+                            return Some((Scheme(scheme), never_indexed));
                         }
                     }
                     PseudoId::Authority => {
                         if let Some(authority) = pseudo.authority.take() {
-                            return Some(Authority(authority));
+                            return Some((Authority(authority), never_indexed));
                         }
                     }
                     PseudoId::Path => {
                         if let Some(path) = pseudo.path.take() {
-                            return Some(Path(path));
+                            return Some((Path(path), never_indexed));
                         }
                     }
                     PseudoId::Protocol => {
                         if let Some(protocol) = pseudo.protocol.take() {
-                            return Some(Protocol(protocol));
+                            return Some((Protocol(protocol), never_indexed));
                         }
                     }
                     PseudoId::Status => {
                         if let Some(status) = pseudo.status.take() {
-                            return Some(Status(status));
+                            return Some((Status(status), never_indexed));
                         }
                     }
                 }
@@ -1001,7 +1203,7 @@ impl Iterator for Iter {
 
         self.fields
             .next()
-            .map(|(name, value)| Field { name, value })
+            .map(|(name, value)| (Field { name, value }, false))
     }
 }
 
@@ -1171,9 +1373,9 @@ impl HeaderBlock {
         // state for other streams, the hpack decoding process must complete.
         let res = decoder.decode_with_meta(&mut cursor, |decoded| {
             let (header, size) = match decoded {
-                hpack::DecodedHeader::Header(header) => {
+                hpack::DecodedHeader::Header(header, representation) => {
                     let size = header.len();
-                    (Some(header), size)
+                    (Some((header, representation)), size)
                 }
                 hpack::DecodedHeader::Malformed { len } => (None, len),
             };
@@ -1183,12 +1385,20 @@ impl HeaderBlock {
                 return ControlFlow::Break(());
             }
 
-            let Some(header) = header else {
+            let Some((header, representation)) = header else {
                 malformed = true;
                 return ControlFlow::Continue(());
             };
 
             use crate::hpack::Header::*;
+
+            // Recorded once known well-formed and within the list size, which charges it,
+            // so that a malformed block's fields, which it doesn't, take no memory.
+            let recorded = (!self.is_over_size && !malformed).then(|| EncodedField {
+                name: Bytes::copy_from_slice(header.name().as_slice()),
+                value: Bytes::copy_from_slice(header.value_slice()),
+                representation,
+            });
 
             match header {
                 Field { name, value } => {
@@ -1212,11 +1422,15 @@ impl HeaderBlock {
                     } else {
                         reg = true;
 
-                        if !self.is_over_size && self.fields.try_append(name, value).is_err() {
-                            // HeaderMap capacity exceeded — treat as over-size
-                            // so the stream is rejected downstream (RST_STREAM / 431)
-                            // instead of panicking on the 24,577th unique header.
-                            self.is_over_size = true;
+                        if !self.is_over_size {
+                            if self.fields.try_append(name.clone(), value).is_err() {
+                                // HeaderMap capacity exceeded — treat as over-size
+                                // so the stream is rejected downstream (RST_STREAM / 431)
+                                // instead of panicking on the 24,577th unique header.
+                                self.is_over_size = true;
+                            } else {
+                                self.order.0.push(name);
+                            }
                         }
                     }
                 }
@@ -1228,8 +1442,22 @@ impl HeaderBlock {
                 Status(v) => set_pseudo!(status, v),
             }
 
+            if let Some(field) = recorded.filter(|_| !malformed && !self.is_over_size) {
+                self.received.fields.push(field);
+            }
+
             ControlFlow::Continue(())
         });
+
+        // Each size update counts as a field's overhead does, so a block can't take one
+        // after another without end.
+        let (size_updates, decoded) = decoder.take_size_updates();
+        for size in size_updates {
+            hpack::push_size_update(&mut self.received.size_updates, size);
+        }
+        let charge = decoded.saturating_mul(decoded_header_size(0, 0));
+        self.decoded_size = self.decoded_size.saturating_add(charge);
+        let _ = check_size!();
 
         match res {
             Ok(()) => {}
@@ -1253,15 +1481,68 @@ impl HeaderBlock {
     fn into_encoding(self, encoder: &mut hpack::Encoder) -> EncodingHeaderBlock {
         let mut hpack = encoder.take_scratch();
         hpack.clear();
+        // A `HeaderMap` can't hold repeats interleaved with other names, so fields in a
+        // recorded order are encoded from a list.
+        let (fields, ordered) = if self.order.0.is_empty() {
+            (self.fields, Vec::new())
+        } else {
+            let ordered = ordered_fields(&self.fields, &self.order.0);
+            (HeaderMap::new(), ordered)
+        };
+        let ordered = ordered.into_iter().map(|(name, value)| {
+            let field = hpack::Header::Field {
+                name: Some(name),
+                value,
+            };
+            (field, false)
+        });
         let headers = Iter {
             pseudo: Some(self.pseudo),
-            fields: self.fields.into_iter(),
-        };
+            fields: fields.into_iter(),
+        }
+        .chain(ordered);
 
-        encoder.encode(headers, &mut hpack);
-
-        EncodingHeaderBlock { hpack }
+        match self.encoding {
+            Some(encoding) => {
+                encoder.encode_as(headers, &encoding, &mut hpack);
+                EncodingHeaderBlock {
+                    hpack,
+                    padding: encoding.padding,
+                    fragments: encoding.fragments.into(),
+                }
+            }
+            None => {
+                encoder.encode(headers, &mut hpack);
+                EncodingHeaderBlock {
+                    hpack,
+                    padding: None,
+                    fragments: VecDeque::new(),
+                }
+            }
+        }
     }
+}
+
+/// `fields` in `order`, each listed name taking the next value of that name, then the
+/// values `order` doesn't list, in map order.
+fn ordered_fields(fields: &HeaderMap, order: &[HeaderName]) -> Vec<(HeaderName, HeaderValue)> {
+    let mut values = HashMap::new();
+    let mut out = Vec::with_capacity(fields.len());
+    for name in order {
+        let listed = values
+            .entry(name)
+            .or_insert_with_key(|name| fields.get_all(*name).iter());
+        if let Some(value) = listed.next() {
+            out.push((name.clone(), value.clone()));
+        }
+    }
+    for name in fields.keys() {
+        let rest = values
+            .remove(name)
+            .unwrap_or_else(|| fields.get_all(name).iter());
+        out.extend(rest.map(|value| (name.clone(), value.clone())));
+    }
+    out
 }
 
 fn calculate_headermap_size(map: &HeaderMap) -> usize {
@@ -1642,5 +1923,37 @@ mod test {
         assert_eq!(order.ids.len(), PseudoId::DEFAULT_IDS.len());
         assert_eq!(order.ids[0], PseudoId::Scheme);
         assert_ne!(order.ids[1], PseudoId::Scheme);
+    }
+
+    #[test]
+    fn ordered_fields_take_listed_values_then_the_rest() {
+        let mut fields = HeaderMap::new();
+        for (name, value) in [
+            ("x", "1"),
+            ("y", "a"),
+            ("x", "2"),
+            ("x", "3"),
+            ("z", "q"),
+            ("y", "b"),
+        ] {
+            fields.append(name, HeaderValue::from_static(value));
+        }
+        let order = ["y", "x", "w", "x", "y", "y"].map(HeaderName::from_static);
+        let fields: Vec<_> = ordered_fields(&fields, &order)
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value.to_str().unwrap().to_owned()))
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                ("y", "a"),
+                ("x", "1"),
+                ("x", "2"),
+                ("y", "b"),
+                ("x", "3"),
+                ("z", "q")
+            ]
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        );
     }
 }
