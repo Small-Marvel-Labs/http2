@@ -108,6 +108,43 @@ impl Store {
         })
     }
 
+    /// The stream `id`, as [`Self::find_mut`] finds it, or closed while its handles still
+    /// hold it, as a response's stream is until its body is taken.
+    pub fn find_held_mut(&mut self, id: &StreamId) -> Option<Ptr<'_>> {
+        let index = match self.ids.get(id) {
+            Some(index) => *index,
+            None => SlabIndex(
+                self.slab
+                    .iter()
+                    .find(|(_, stream)| stream.id == *id)
+                    .map(|(index, _)| index)? as u32,
+            ),
+        };
+
+        Some(Ptr {
+            key: Key {
+                index,
+                stream_id: *id,
+            },
+            store: self,
+        })
+    }
+
+    /// The stream `id`, if open, or still sending, here.
+    pub fn find(&self, id: &StreamId) -> Option<&Stream> {
+        self.ids.get(id).map(|index| &self.slab[index.0 as usize])
+    }
+
+    /// Whether the stream `id` is open, or still sending, here.
+    pub fn contains(&self, id: &StreamId) -> bool {
+        self.ids.contains_key(id)
+    }
+
+    /// Whether the stream `id` is here, as [`Self::find_held_mut`] finds it.
+    pub fn holds(&self, id: &StreamId) -> bool {
+        self.contains(id) || self.slab.iter().any(|(_, stream)| stream.id == *id)
+    }
+
     pub fn insert(&mut self, id: StreamId, val: Stream) -> Ptr<'_> {
         let index = SlabIndex(self.slab.insert(val) as u32);
         assert!(self.ids.insert(id, index).is_none());

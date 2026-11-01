@@ -1,3 +1,4 @@
+use crate::ext::{FrameLog, LoggedFrame, PrefaceRecorder, ReceivedPreface};
 use crate::frame::{self, Frame, Kind, Reason};
 use crate::frame::{
     DEFAULT_MAX_FRAME_SIZE, DEFAULT_SETTINGS_HEADER_TABLE_SIZE, MAX_MAX_FRAME_SIZE,
@@ -9,7 +10,7 @@ use crate::tracing;
 
 use futures_core::Stream;
 
-use bytes::{Buf, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 
 use std::io;
 
@@ -45,6 +46,12 @@ struct FrameDecoder {
     fields_hint: usize,
 
     partial: Option<Partial>,
+
+    /// Logs the peer's frames, when recording them.
+    frame_log: Option<FrameLog>,
+
+    /// Records the peer's connection preface, until it is complete.
+    preface: Option<PrefaceRecorder>,
 }
 
 /// Partially loaded headers frame
@@ -69,6 +76,16 @@ impl<T> FramedRead<T> {
     pub fn new(inner: InnerFramedRead<T, LengthDelimitedCodec>) -> FramedRead<T> {
         let decoder = FrameDecoder::new(inner.decoder().max_frame_length());
         FramedRead { inner, decoder }
+    }
+
+    /// Logs every frame the peer sends but DATA to `log`.
+    pub fn set_frame_log(&mut self, log: FrameLog) {
+        self.decoder.frame_log = Some(log);
+    }
+
+    /// Records the peer's connection preface into `preface`.
+    pub fn set_received_preface(&mut self, preface: &ReceivedPreface) {
+        self.decoder.preface = Some(preface.recorder());
     }
 
     pub fn get_ref(&self) -> &T {
@@ -131,6 +148,8 @@ impl FrameDecoder {
             ),
             fields_hint: 0,
             partial: None,
+            frame_log: None,
+            preface: None,
         }
     }
 
@@ -158,6 +177,24 @@ impl FrameDecoder {
     fn decode(&mut self, bytes: BytesMut) -> Result<Option<Frame>, Error> {
         decode_frame(self, bytes)
     }
+
+    /// Whether received frames are logged or the peer's preface is still recorded.
+    fn records(&self) -> bool {
+        self.frame_log.is_some() || self.preface.is_some()
+    }
+
+    /// Logs a received frame (`None` for one of a kind not logged), and records the peer's
+    /// preface from it until the preface is complete.
+    fn record(&mut self, logged: Option<LoggedFrame>) {
+        if let Some(recorder) = &mut self.preface
+            && !recorder.record(logged.as_ref())
+        {
+            self.preface = None;
+        }
+        if let (Some(log), Some(logged)) = (&self.frame_log, logged) {
+            log.push(logged);
+        }
+    }
 }
 
 /// Decodes a frame.
@@ -177,6 +214,25 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
     }
 
     let kind = head.kind();
+
+    // SETTINGS as sent, unknown identifiers included, which the frame drops.
+    let settings = match (decoder.records(), kind) {
+        (true, Kind::Settings) => Some(LoggedFrame::Settings {
+            ack: head.flag() & 0x1 == 0x1,
+            params: bytes[frame::HEADER_LEN..]
+                .as_chunks::<6>()
+                .0
+                .iter()
+                .map(|p| {
+                    (
+                        u16::from_be_bytes([p[0], p[1]]),
+                        u32::from_be_bytes([p[2], p[3], p[4], p[5]]),
+                    )
+                })
+                .collect(),
+        }),
+        _ => None,
+    };
 
     tracing::trace!(frame.kind = ?kind);
 
@@ -377,6 +433,15 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
                 }
             }
 
+            match &mut partial.frame {
+                Continuable::Headers(headers) => {
+                    headers.push_fragment(bytes.len() - frame::HEADER_LEN);
+                }
+                Continuable::PushPromise(push) => {
+                    push.push_fragment(bytes.len() - frame::HEADER_LEN);
+                }
+            }
+
             // Extend the buf
             if partial.buf.is_empty() {
                 partial.buf = bytes.split_off(frame::HEADER_LEN);
@@ -459,8 +524,21 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
             }
         }
         Kind::Unknown => {
-            // Unknown frames are ignored
-            return Ok(None);
+            let payload = Bytes::copy_from_slice(&bytes[frame::HEADER_LEN..]);
+            if decoder.records() {
+                let unknown = LoggedFrame::Unknown {
+                    kind: bytes[3],
+                    flags: head.flag(),
+                    stream_id: head.stream_id().into(),
+                    length: payload.len() as u32,
+                    payload: payload.clone(),
+                };
+                decoder.record(Some(unknown));
+            }
+            // Handed over for a caller relaying them (see `Control::relay_received`).
+            return Ok(Some(
+                frame::Unknown::new(bytes[3], head.flag(), head.stream_id().into(), payload).into(),
+            ));
         }
     };
 
@@ -468,7 +546,46 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
         decoder.update_fields_hint(headers.fields().keys_len());
     }
 
+    if decoder.records() {
+        decoder.record(logged_frame(&frame, settings));
+    }
+
     Ok(Some(frame))
+}
+
+/// A decoded frame as logged, `None` for one of a kind not logged.
+fn logged_frame(frame: &Frame, settings: Option<LoggedFrame>) -> Option<LoggedFrame> {
+    match frame {
+        Frame::Settings(_) => settings,
+        Frame::WindowUpdate(f) => Some(LoggedFrame::WindowUpdate {
+            stream_id: f.stream_id().into(),
+            increment: f.size_increment(),
+        }),
+        Frame::Priority(f) => Some(LoggedFrame::Priority {
+            stream_id: f.stream_id().into(),
+            priority: f.dependency().to_ext(),
+        }),
+        Frame::Headers(f) => Some(LoggedFrame::Headers {
+            stream_id: f.stream_id().into(),
+            end_stream: f.is_end_stream(),
+            priority: f.stream_dep().map(|dep| dep.to_ext()),
+            pseudo_order: Vec::new(),
+        }),
+        Frame::Ping(f) => Some(LoggedFrame::Ping {
+            ack: f.is_ack(),
+            payload: *f.payload(),
+        }),
+        Frame::Reset(f) => Some(LoggedFrame::Reset {
+            stream_id: f.stream_id().into(),
+            error_code: f.reason().into(),
+        }),
+        Frame::GoAway(f) => Some(LoggedFrame::GoAway {
+            last_stream_id: f.last_stream_id().into(),
+            error_code: f.reason().into(),
+            debug_data: f.debug_data().clone(),
+        }),
+        Frame::Data(_) | Frame::PushPromise(_) | Frame::Unknown(_) => None,
+    }
 }
 
 impl<T> Stream for FramedRead<T>

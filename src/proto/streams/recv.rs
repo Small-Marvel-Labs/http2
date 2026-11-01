@@ -1,6 +1,7 @@
 use super::stream::ContentLength;
 use super::*;
 use crate::codec::UserError;
+use crate::ext::{GiveBack, HeaderOrder};
 use crate::frame::{DEFAULT_INITIAL_WINDOW_SIZE, PushPromiseHeaderError, Reason};
 use crate::proto;
 use crate::tracing;
@@ -21,8 +22,21 @@ pub(super) struct Recv {
     /// Connection level flow control governing received data
     flow: FlowControl,
 
+    /// The unclaimed capacity a stream WINDOW_UPDATE waits for, when set
+    stream_threshold: Option<WindowSize>,
+
     /// Amount of connection window capacity currently used by outstanding streams.
     in_flight_data: WindowSize,
+
+    /// The padding of streams' frames that a WINDOW_UPDATE of the connection's own grows
+    /// its window by (see `Stream::unrelayed_padding`).
+    unrelayed_padding: WindowSize,
+
+    /// The DATA frames received that wait to be taken (see [`Recv::poll_buffered_room`]).
+    buffered_frames: usize,
+
+    /// The task waiting for room among the data received (see [`Recv::poll_buffered_room`]).
+    buffered_task: Option<Waker>,
 
     /// The lowest stream ID that is still idle
     next_stream_id: Result<StreamId, StreamIdOverflow>,
@@ -71,7 +85,7 @@ pub(super) struct Recv {
 pub(super) enum Event {
     Headers(peer::PollMessage),
     Data(DataEvent),
-    Trailers(HeaderMap),
+    Trailers(HeaderMap, HeaderOrder),
     InformationalHeaders(peer::PollMessage),
 }
 
@@ -79,6 +93,8 @@ pub(super) enum Event {
 pub(super) struct DataEvent {
     pub(super) payload: Bytes,
     pub(super) is_budgeted: bool,
+    /// Its frame's padding, held until it is taken (see `Recv::recv_data`).
+    pub(super) padding: WindowSize,
 }
 
 #[derive(Debug)]
@@ -86,6 +102,16 @@ pub(super) enum RecvHeaderBlockError {
     Oversize,
     State(Error),
 }
+
+/// How many octets of the data received a connection holds unreleased before it reads no
+/// more frames (see [`Recv::poll_buffered_room`]): relayed windows can be far larger, and a
+/// caller passing the data on to a peer slower to take it would otherwise hold all of it.
+const BUFFERED_DATA: WindowSize = 16 << 20;
+
+/// How many DATA frames received a connection holds untaken before it reads no more
+/// frames (see [`Recv::poll_buffered_room`]): empty or small ones take memory their data
+/// doesn't count for.
+const BUFFERED_FRAMES: usize = 1 << 14;
 
 #[derive(Debug)]
 pub(crate) enum Open {
@@ -104,11 +130,16 @@ impl Recv {
         flow.inc_window(DEFAULT_INITIAL_WINDOW_SIZE)
             .expect("invalid initial remote window size");
         flow.assign_capacity(DEFAULT_INITIAL_WINDOW_SIZE).unwrap();
+        flow.set_threshold(config.connection_window_threshold);
 
         Recv {
             init_window_sz: DEFAULT_INITIAL_WINDOW_SIZE,
             flow,
+            stream_threshold: config.stream_window_threshold,
             in_flight_data: 0 as WindowSize,
+            unrelayed_padding: 0,
+            buffered_frames: 0,
+            buffered_task: None,
             next_stream_id: Ok(next_stream_id.into()),
             pending_window_updates: store::Queue::new(),
             last_processed_id: StreamId::ZERO,
@@ -127,6 +158,38 @@ impl Recv {
     /// Returns the initial receive window size
     pub fn init_window_sz(&self) -> WindowSize {
         self.init_window_sz
+    }
+
+    /// The unclaimed capacity a new stream's WINDOW_UPDATE waits for, when set.
+    pub fn stream_threshold(&self) -> Option<WindowSize> {
+        self.stream_threshold
+    }
+
+    /// Grows the connection's receive window by each of `increments`, which WINDOW_UPDATEs
+    /// of our own announce, leaving the unclaimed capacity as is; by none should one not fit.
+    pub fn inc_connection_window(
+        &mut self,
+        increments: impl IntoIterator<Item = WindowSize>,
+    ) -> Result<(), UserError> {
+        let mut flow = self.flow;
+        for increment in increments {
+            flow.inc_recv_window(increment)
+                .map_err(|_| UserError::InvalidWindowUpdate)?;
+        }
+        self.flow = flow;
+        Ok(())
+    }
+
+    /// Has the connection announce the window it gives itself as soon as it does, rather
+    /// than once enough of it is unclaimed: a stream's window grows only by relayed
+    /// WINDOW_UPDATEs, and data released otherwise may not come to make up the rest.
+    pub fn announce_window_at_once(&mut self, task: &mut Option<Waker>) {
+        self.flow.set_threshold(Some(1));
+        if self.flow.unclaimed_capacity(self.in_flight_data).is_some()
+            && let Some(task) = task.take()
+        {
+            task.wake();
+        }
     }
 
     /// Returns the ID of the last processed stream
@@ -165,7 +228,7 @@ impl Recv {
     /// The caller ensures that the frame represents headers and not trailers.
     pub fn recv_headers(
         &mut self,
-        frame: frame::Headers,
+        mut frame: frame::Headers,
         stream: &mut store::Ptr,
         counts: &mut Counts,
     ) -> Result<(), RecvHeaderBlockError> {
@@ -230,6 +293,7 @@ impl Recv {
         }
 
         if frame.is_over_size() {
+            stream.header_list_too_large = true;
             // A frame is over size if the decoded header block was bigger than
             // SETTINGS_MAX_HEADER_LIST_SIZE.
             //
@@ -250,6 +314,10 @@ impl Recv {
         }
 
         let stream_id = frame.stream_id();
+        let order = frame.take_header_order();
+        let encoding = stream
+            .records_received
+            .then(|| frame.take_received_encoding());
         let (pseudo, fields) = frame.into_parts();
 
         if pseudo.protocol.is_some()
@@ -266,15 +334,20 @@ impl Recv {
         }
 
         if !pseudo.is_informational() {
+            if let Some(encoding) = encoding {
+                stream.received = Some((encoding, crate::ext::BodyFrames::default()));
+            }
             let message = counts
                 .peer()
-                .convert_poll_message(pseudo, fields, stream_id)?;
+                .convert_poll_message(pseudo, fields, order, stream_id)?;
 
             // Push the frame onto the stream's recv buffer
             stream
                 .pending_recv
                 .push_back(&mut self.buffer, Event::Headers(message));
             stream.notify_recv();
+            // A head ending the stream ends the pushes promised on it.
+            stream.notify_push();
 
             // Only servers can receive a headers frame that initiates the stream.
             // This is verified in `Streams` before calling this function.
@@ -286,9 +359,13 @@ impl Recv {
         } else {
             // This is an informational response (1xx status code)
             // Convert to response and store it for polling
-            let message = counts
+            let mut message = counts
                 .peer()
-                .convert_poll_message(pseudo, fields, stream_id)?;
+                .convert_poll_message(pseudo, fields, order, stream_id)?;
+            if let (peer::PollMessage::Client(response), Some(encoding)) = (&mut message, encoding)
+            {
+                response.extensions_mut().insert(encoding);
+            }
 
             tracing::trace!("Received informational response: stream_id={:?}", stream_id);
 
@@ -430,7 +507,7 @@ impl Recv {
     /// Transition the stream based on receiving trailers
     pub fn recv_trailers(
         &mut self,
-        frame: frame::Headers,
+        mut frame: frame::Headers,
         stream: &mut store::Ptr,
     ) -> Result<(), Error> {
         // Transition the state
@@ -441,15 +518,56 @@ impl Recv {
             return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR));
         }
 
+        if let Some((_, body)) = &stream.received {
+            body.set_trailers(frame.take_received_encoding());
+        }
+        let order = frame.take_header_order();
         let trailers = frame.into_fields();
 
         // Push the frame onto the stream's recv buffer
         stream
             .pending_recv
-            .push_back(&mut self.buffer, Event::Trailers(trailers));
+            .push_back(&mut self.buffer, Event::Trailers(trailers, order));
         stream.notify_recv();
+        stream.notify_push();
 
         Ok(())
+    }
+
+    /// Ready once the data received and not yet released is less than [`BUFFERED_DATA`],
+    /// and the DATA frames received and not yet taken fewer than [`BUFFERED_FRAMES`].
+    pub fn poll_buffered_room(&mut self, cx: &Context) -> Poll<()> {
+        if self.has_buffered_room() {
+            return Poll::Ready(());
+        }
+        self.buffered_task = Some(cx.waker().clone());
+        Poll::Pending
+    }
+
+    fn has_buffered_room(&self) -> bool {
+        self.in_flight_data < BUFFERED_DATA && self.buffered_frames < BUFFERED_FRAMES
+    }
+
+    /// Wakes the task waiting for room among the data received, once there is.
+    fn wake_buffered(&mut self) {
+        if self.has_buffered_room()
+            && let Some(task) = self.buffered_task.take()
+        {
+            task.wake();
+        }
+    }
+
+    /// Counts `capacity` of the data received as released, waking the task waiting for room
+    /// among it.
+    fn release_in_flight(&mut self, capacity: WindowSize) {
+        self.in_flight_data -= capacity;
+        self.wake_buffered();
+    }
+
+    /// Counts a DATA frame received as taken, waking the task waiting for room among them.
+    fn take_buffered_frame(&mut self) {
+        self.buffered_frames -= 1;
+        self.wake_buffered();
     }
 
     /// Releases capacity of the connection
@@ -461,14 +579,14 @@ impl Recv {
         );
 
         // Decrement in-flight data
-        self.in_flight_data -= capacity;
+        self.release_in_flight(capacity);
 
         // Assign capacity to connection
         // TODO: proper error handling
         let _res = self.flow.assign_capacity(capacity);
         debug_assert!(_res.is_ok());
 
-        if self.flow.unclaimed_capacity().is_some()
+        if self.flow.unclaimed_capacity(self.in_flight_data).is_some()
             && let Some(task) = task.take()
         {
             task.wake();
@@ -488,6 +606,13 @@ impl Recv {
             return Err(UserError::ReleaseCapacityTooBig);
         }
 
+        if stream.recv_flow.is_mirror() {
+            // The peer's WINDOW_UPDATEs the data is relayed to grow the windows instead.
+            self.release_in_flight(capacity);
+            stream.in_flight_recv_data -= capacity;
+            return Ok(());
+        }
+
         self.release_connection_capacity(capacity, task);
 
         // Decrement in-flight data
@@ -498,7 +623,11 @@ impl Recv {
         let _res = stream.recv_flow.assign_capacity(capacity);
         debug_assert!(_res.is_ok());
 
-        if stream.recv_flow.unclaimed_capacity().is_some() {
+        if stream
+            .recv_flow
+            .unclaimed_capacity(stream.in_flight_recv_data)
+            .is_some()
+        {
             // Queue the stream for sending the WINDOW_UPDATE frame.
             self.pending_window_updates.push(stream);
 
@@ -516,6 +645,7 @@ impl Recv {
         stream: &mut store::Ptr,
         task: &mut Option<Waker>,
         counts: &mut Counts,
+        give_back: impl FnOnce() -> GiveBack,
     ) {
         debug_assert_eq!(stream.ref_count, 0);
 
@@ -530,7 +660,42 @@ impl Recv {
             stream.in_flight_recv_data = 0;
         }
 
+        // The data taken that the relaying peer, resetting the stream it went on, wasn't sent
+        // grows the connection's window here, its WINDOW_UPDATEs never growing it by that:
+        // at once should that reset have come, else as it comes (`give_back`).
+        if stream.mirrored_taken != 0
+            && let Some((_, body)) = &stream.received
+        {
+            let unsent = body.refund(stream.data_taken, stream.mirrored_taken, give_back);
+            stream.mirrored_taken = 0;
+            if let Some(unsent) = unsent {
+                tracing::trace!(
+                    "auto-release closed stream ({:?}) unsent: {:?}",
+                    stream.id,
+                    unsent
+                );
+                self.give_back(unsent, task);
+            }
+        }
+
         self.clear_recv_buffer(stream, task, counts);
+    }
+
+    /// Grows the connection's window by `octets` of data a mirrored stream took that the
+    /// relaying peer, resetting the stream it went on, wasn't sent (see
+    /// `BodyFrames::relay_reset`).
+    pub fn give_back(&mut self, octets: u64, task: &mut Option<Waker>) {
+        let octets = octets.min(u64::from(MAX_WINDOW_SIZE)) as WindowSize;
+        if octets == 0 {
+            return;
+        }
+        let _res = self.flow.assign_capacity(octets);
+        debug_assert!(_res.is_ok());
+        if self.flow.unclaimed_capacity(self.in_flight_data).is_some()
+            && let Some(task) = task.take()
+        {
+            task.wake();
+        }
     }
 
     /// Set the "target" connection window size.
@@ -576,7 +741,7 @@ impl Recv {
         // If changing the target capacity means we gained a bunch of capacity,
         // enough that we went over the update threshold, then schedule sending
         // a connection WINDOW_UPDATE.
-        if self.flow.unclaimed_capacity().is_some()
+        if self.flow.unclaimed_capacity(self.in_flight_data).is_some()
             && let Some(task) = task.take()
         {
             task.wake();
@@ -591,6 +756,10 @@ impl Recv {
     ) -> Result<(), proto::Error> {
         if let Some(val) = settings.is_extended_connect_protocol_enabled() {
             self.is_extended_connect_protocol_enabled = val;
+        }
+
+        if let Some(val) = settings.is_push_enabled() {
+            self.is_push_enabled = val;
         }
 
         if let Some(target) = settings.initial_window_size() {
@@ -631,7 +800,11 @@ impl Recv {
                         // Capacity released before the ACK can cross the
                         // WINDOW_UPDATE threshold once the window shrinks.
                         // Nothing else queues it, so the peer would stall.
-                        if stream.recv_flow.unclaimed_capacity().is_some() {
+                        if stream
+                            .recv_flow
+                            .unclaimed_capacity(stream.in_flight_recv_data)
+                            .is_some()
+                        {
                             self.pending_window_updates.push(&mut stream);
                         }
                         Ok::<_, proto::Error>(())
@@ -726,6 +899,16 @@ impl Recv {
             return Err(Error::library_reset(stream.id, Reason::FLOW_CONTROL_ERROR));
         }
 
+        stream.data_received += frame.payload().len() as u64;
+
+        let recorded = stream.received.as_ref().is_none_or(|(_, body)| {
+            body.push_data(
+                frame.payload().len(),
+                frame.pad_len(),
+                frame.is_end_stream(),
+            )
+        });
+
         // use payload len, padding doesn't count for content-length
         if stream.dec_content_length(frame.payload().len()).is_err() {
             proto_err!(stream:
@@ -750,6 +933,7 @@ impl Recv {
                 proto_err!(conn: "recv_data: failed to transition to closed state; stream={:?}", stream.id);
                 return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
             }
+            stream.notify_push();
         }
 
         // Received a frame, but no one cared about it. fix issue#648
@@ -774,7 +958,14 @@ impl Recv {
         // Auto-release padding overhead (pad_len field + padding bytes),
         // since the user only sees the data payload via `payload()`.
         let padding = (frame.flow_controlled_len() - frame.payload().len()) as WindowSize;
-        if padding > 0 {
+        // An empty DATA frame without END_STREAM has no effect on the HTTP message, so
+        // the user gets it only while its body's frames are recorded.
+        let passed =
+            !frame.payload().is_empty() || frame.is_end_stream() || stream.received.is_some();
+        // That of a frame the body's frames kept waits for its taking, as its data does: the
+        // relaying peer is sent it with that, and a frame never taken gives it back.
+        let held = if recorded && passed { padding } else { 0 };
+        if padding > held {
             tracing::trace!(
                 "recv_data; auto-releasing padding of {:?} for {:?}",
                 padding,
@@ -783,12 +974,18 @@ impl Recv {
             let _res = self.release_capacity(padding, stream, &mut None);
             // cannot fail, we JUST added more in_flight data above.
             debug_assert!(_res.is_ok());
+            // The body's frames didn't keep this one, so the relaying peer isn't sent its
+            // padding, nor grows the windows by it.
+            if !recorded && stream.recv_flow.is_mirror() {
+                stream.unrelayed_padding = stream.unrelayed_padding.saturating_add(padding);
+                self.unrelayed_padding = self.unrelayed_padding.saturating_add(padding);
+                self.pending_window_updates.push(stream);
+            }
         }
 
-        // An empty DATA frame without END_STREAM has no effect on the HTTP
-        // message. Padding has already been accounted for and released above,
-        // so there is no event to pass to the user.
-        if frame.payload().is_empty() && !frame.is_end_stream() {
+        // Padding has already been accounted for and released above, so there is no
+        // event to pass to the user.
+        if !passed {
             return Ok(());
         }
 
@@ -796,10 +993,12 @@ impl Recv {
         let event = Event::Data(DataEvent {
             payload: frame.into_payload(),
             is_budgeted,
+            padding: held,
         });
 
         // Push the frame onto the recv buffer
         stream.pending_recv.push_back(&mut self.buffer, event);
+        self.buffered_frames += 1;
         stream.notify_recv();
 
         Ok(())
@@ -841,7 +1040,7 @@ impl Recv {
 
     pub fn recv_push_promise(
         &mut self,
-        frame: frame::PushPromise,
+        mut frame: frame::PushPromise,
         stream: &mut store::Ptr,
     ) -> Result<(), Error> {
         stream.state.reserve_remote()?;
@@ -869,8 +1068,15 @@ impl Recv {
         }
 
         let promised_id = frame.promised_id();
+        let recorded = stream
+            .records_received
+            .then(|| (frame.take_received_encoding(), frame.take_header_order()));
         let (pseudo, fields) = frame.into_parts();
-        let req = crate::server::Peer::convert_poll_message(pseudo, fields, promised_id)?;
+        let mut req = crate::server::Peer::convert_poll_message(pseudo, fields, promised_id)?;
+        if let Some((encoding, order)) = recorded {
+            req.extensions_mut().insert(encoding);
+            req.extensions_mut().insert(order);
+        }
 
         if let Err(e) = frame::PushPromise::validate_request(&req) {
             use PushPromiseHeaderError::*;
@@ -988,11 +1194,13 @@ impl Recv {
         let mut to_release: WindowSize = 0;
         while let Some(event) = stream.pending_recv.pop_front(&mut self.buffer) {
             if let Event::Data(data) = &event {
+                self.take_buffered_frame();
                 if data.is_budgeted {
                     counts.release_data_frame(data.payload.len());
                 }
                 to_release = to_release
                     .saturating_add(data.payload.len() as WindowSize)
+                    .saturating_add(data.padding)
                     .min(stream.in_flight_recv_data);
             }
         }
@@ -1152,7 +1360,7 @@ impl Recv {
         T: AsyncWrite + Unpin,
         B: Buf,
     {
-        if let Some(incr) = self.flow.unclaimed_capacity() {
+        if let Some(incr) = self.flow.unclaimed_capacity(self.in_flight_data) {
             let frame = frame::WindowUpdate::new(StreamId::zero(), incr);
 
             // Ensure the codec has capacity
@@ -1166,8 +1374,19 @@ impl Recv {
 
             // Update flow control
             self.flow
-                .inc_window(incr)
+                .window_update_sent(incr)
                 .expect("unexpected flow control state");
+        }
+
+        if self.unrelayed_padding != 0 {
+            if !dst.has_send_capacity() {
+                return Ok(BufferStatus::CodecFull);
+            }
+            let incr = std::mem::take(&mut self.unrelayed_padding);
+            if self.flow.inc_recv_window(incr).is_ok() {
+                dst.buffer(frame::WindowUpdate::new(StreamId::zero(), incr).into())
+                    .expect("invalid WINDOW_UPDATE frame");
+            }
         }
 
         Ok(BufferStatus::Complete)
@@ -1211,7 +1430,10 @@ impl Recv {
                 }
 
                 // TODO: de-dup
-                if let Some(incr) = stream.recv_flow.unclaimed_capacity() {
+                if let Some(incr) = stream
+                    .recv_flow
+                    .unclaimed_capacity(stream.in_flight_recv_data)
+                {
                     // Create the WINDOW_UPDATE frame
                     let frame = frame::WindowUpdate::new(stream.id, incr);
 
@@ -1222,8 +1444,14 @@ impl Recv {
                     // Update flow control
                     stream
                         .recv_flow
-                        .inc_window(incr)
+                        .window_update_sent(incr)
                         .expect("unexpected flow control state");
+                } else if stream.unrelayed_padding != 0 {
+                    let incr = std::mem::take(&mut stream.unrelayed_padding);
+                    if stream.recv_flow.inc_recv_window(incr).is_ok() {
+                        dst.buffer(frame::WindowUpdate::new(stream.id, incr).into())
+                            .expect("invalid WINDOW_UPDATE frame");
+                    }
                 }
             })
         }
@@ -1236,10 +1464,20 @@ impl Recv {
     pub fn poll_data(
         &mut self,
         cx: &Context,
-        stream: &mut Stream,
+        stream: &mut store::Ptr,
+        task: &mut Option<Waker>,
     ) -> Poll<Option<Result<DataEvent, proto::Error>>> {
         match stream.pending_recv.pop_front(&mut self.buffer) {
-            Some(Event::Data(data)) => Poll::Ready(Some(Ok(data))),
+            Some(Event::Data(data)) => {
+                self.take_buffered_frame();
+                // Its padding goes now.
+                if data.padding != 0 {
+                    let _res = self.release_capacity(data.padding, stream, task);
+                    debug_assert!(_res.is_ok());
+                    stream.take_data(data.padding);
+                }
+                Poll::Ready(Some(Ok(data)))
+            }
             Some(event) => {
                 // Frame is trailer
                 stream.pending_recv.push_front(&mut self.buffer, event);
@@ -1265,9 +1503,9 @@ impl Recv {
         &mut self,
         cx: &Context,
         stream: &mut Stream,
-    ) -> Poll<Option<Result<HeaderMap, proto::Error>>> {
+    ) -> Poll<Option<Result<(HeaderMap, HeaderOrder), proto::Error>>> {
         match stream.pending_recv.pop_front(&mut self.buffer) {
-            Some(Event::Trailers(trailers)) => Poll::Ready(Some(Ok(trailers))),
+            Some(Event::Trailers(trailers, order)) => Poll::Ready(Some(Ok((trailers, order)))),
             Some(event) => {
                 // Frame is not trailers.. not ready to poll trailers yet.
                 stream.pending_recv.push_front(&mut self.buffer, event);
@@ -1315,9 +1553,9 @@ impl Recv {
         stream: &mut Stream,
         headers: &mut frame::Headers,
     ) -> io::Result<()> {
-        if stream.initial_window != Some(stream::InitialWindow::Pending) {
+        let Some(stream::InitialWindow::Pending(created)) = stream.initial_window else {
             return Ok(());
-        }
+        };
         let Some(target) = self.initial_target_stream_window_sz else {
             return Ok(());
         };
@@ -1326,13 +1564,19 @@ impl Recv {
         // A new stream uses that baseline; existing streams retain the old
         // allowance until ACK so in-flight DATA remains legal (RFC 9113 §6.9.2).
         // https://www.rfc-editor.org/rfc/rfc9113.html#section-6.9.2
+        // The window moves from the one it was created with, keeping what the request set
+        // on it (threshold, own window, the WINDOW_UPDATEs following its HEADERS).
         let advertised = self.sent_initial_window_sz;
-        let mut flow = FlowControl::new();
-        flow.inc_window(target.max(advertised))
-            .and_then(|()| flow.assign_capacity(target.max(advertised)))
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "invalid initial stream window")
-            })?;
+        let window = target.max(advertised);
+        let mut flow = stream.recv_flow;
+        match window.cmp(&created) {
+            Ordering::Less => flow.dec_recv_window(created - window),
+            Ordering::Greater => flow
+                .inc_window(window - created)
+                .and_then(|()| flow.assign_capacity(window - created)),
+            Ordering::Equal => Ok(()),
+        }
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid initial stream window"))?;
         stream.recv_flow = flow;
         stream.initial_window = Some(stream::InitialWindow::Sent(advertised));
 
@@ -1365,7 +1609,7 @@ impl Recv {
 
     pub(crate) fn init_request_window(&self, stream: &mut Stream) {
         if self.initial_target_stream_window_sz.is_some() {
-            stream.initial_window = Some(stream::InitialWindow::Pending);
+            stream.initial_window = Some(stream::InitialWindow::Pending(self.init_window_sz));
         }
     }
 
@@ -1384,7 +1628,7 @@ impl Recv {
     ) -> Result<bool, proto::Error> {
         match stream.initial_window {
             None => return Ok(false),
-            Some(stream::InitialWindow::Pending) => {}
+            Some(stream::InitialWindow::Pending(_)) => {}
             Some(stream::InitialWindow::Sent(baseline)) => {
                 // Requests opened after the SETTINGS already include its
                 // baseline. Do not apply the same decrease again on ACK.
@@ -1430,6 +1674,11 @@ mod tests {
             data_frame_budget: DataFrameBudget::Configured(DEFAULT_DATA_FRAME_BUDGET),
             headers_priority_policy: HeadersPriorityPolicy::default(),
             headers_pseudo_order: None,
+            preface_frames: Vec::new(),
+            connection_window_threshold: None,
+            stream_window_threshold: None,
+            frame_log: None,
+            received_frame_log: None,
         };
         let mut recv = Recv::new(peer::Dyn::Server, &config);
         let mut store = Store::new();
@@ -1445,8 +1694,10 @@ mod tests {
                 Event::Data(DataEvent {
                     payload: data.clone(),
                     is_budgeted: true,
+                    padding: 0,
                 }),
             );
+            recv.buffered_frames += 1;
         }
         stream.in_flight_recv_data = DEFAULT_INITIAL_WINDOW_SIZE;
         recv.in_flight_data = DEFAULT_INITIAL_WINDOW_SIZE;

@@ -2,6 +2,12 @@ use super::*;
 use crate::frame::StreamDependency;
 use crate::tracing;
 
+use std::collections::VecDeque;
+
+/// How many of the streams it reset, then released, a connection remembers past the reset
+/// streams it keeps whole (see [`Counts::reset_forgotten`]).
+const FORGOTTEN_RESETS: usize = 4096;
+
 #[derive(Debug)]
 struct Budget {
     spent: usize,
@@ -92,6 +98,9 @@ pub(super) struct Counts {
     /// Open requests offered as `HEADERS` chain parents. Kept here because
     /// every stream close passes through [`Counts::transition_after`].
     chain_parents: ChainParents,
+    /// The latest streams reset here, then released, whose peer's frames sent before it
+    /// got the reset are ignored (see [`Self::reset_forgotten`]).
+    forgotten_resets: VecDeque<StreamId>,
 }
 
 impl Counts {
@@ -113,6 +122,7 @@ impl Counts {
             data_frame_budget_is_auto: config.data_frame_budget.is_auto(),
             num_recv_empty_data_frames: 0,
             chain_parents: ChainParents::default(),
+            forgotten_resets: VecDeque::new(),
         }
     }
 
@@ -156,6 +166,13 @@ impl Counts {
     /// Ends the current run of empty DATA frames.
     pub fn reset_empty_data_frames(&mut self) {
         self.num_recv_empty_data_frames = 0;
+    }
+
+    /// Whether stream `id` is one of the latest reset here and released since: the frames
+    /// its peer sent before it got the reset are ignored (RFC 9113 §5.1), rather than
+    /// answered with STREAM_CLOSED, as those of a stream it ended otherwise are.
+    pub fn reset_forgotten(&self, id: StreamId) -> bool {
+        self.forgotten_resets.contains(&id)
     }
 
     /// Returns true when the next opened stream will reach capacity of outbound streams
@@ -351,6 +368,12 @@ impl Counts {
 
         // Release the stream if it requires releasing
         if stream.is_released() {
+            if stream.state.is_local_error() {
+                if self.forgotten_resets.len() == FORGOTTEN_RESETS {
+                    self.forgotten_resets.pop_front();
+                }
+                self.forgotten_resets.push_back(stream.id);
+            }
             stream.remove();
         }
     }
@@ -418,6 +441,11 @@ mod tests {
             data_frame_budget: DataFrameBudget::Configured(DEFAULT_DATA_FRAME_BUDGET),
             headers_priority_policy: HeadersPriorityPolicy::default(),
             headers_pseudo_order: None,
+            preface_frames: Vec::new(),
+            connection_window_threshold: None,
+            stream_window_threshold: None,
+            frame_log: None,
+            received_frame_log: None,
         }
     }
 

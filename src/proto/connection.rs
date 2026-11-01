@@ -1,4 +1,5 @@
 use crate::codec::UserError;
+use crate::ext::{FrameLog, LoggedFrame, PrefaceFrame};
 use crate::frame::{Priorities, Priority, PseudoOrder, Reason, StreamId};
 use crate::{client, server, tracing};
 
@@ -97,6 +98,11 @@ pub(crate) struct Config {
     pub priorities: Option<Priorities>,
     pub preface_ping: Option<Duration>,
     pub preface_ping_timeout: Option<Duration>,
+    pub preface_frames: Vec<PrefaceFrame>,
+    pub connection_window_threshold: Option<WindowSize>,
+    pub stream_window_threshold: Option<WindowSize>,
+    pub frame_log: Option<FrameLog>,
+    pub received_frame_log: Option<FrameLog>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -185,6 +191,11 @@ where
                 data_frame_budget: config.data_frame_budget,
                 headers_priority_policy: std::mem::take(&mut config.headers_priority_policy),
                 headers_pseudo_order: config.headers_pseudo_order.clone(),
+                preface_frames: config.preface_frames.clone(),
+                connection_window_threshold: config.connection_window_threshold,
+                stream_window_threshold: config.stream_window_threshold,
+                frame_log: config.frame_log.clone(),
+                received_frame_log: config.received_frame_log.clone(),
             }
         }
         let state = if P::r#dyn().is_server() {
@@ -212,7 +223,7 @@ where
                 pending_refusal: None,
                 ping_pong: PingPong::new(config.preface_ping, config.preface_ping_timeout),
                 read_activity: false,
-                settings: Settings::new(config.settings),
+                settings: Settings::new(),
                 streams,
                 #[cfg(feature = "tracing")]
                 span,
@@ -232,14 +243,14 @@ where
     pub(crate) fn set_initial_window_size(&mut self, size: WindowSize) -> Result<(), UserError> {
         let mut settings = frame::Settings::default();
         settings.set_initial_window_size(Some(size));
-        self.inner.settings.send_settings(settings)
+        self.inner.settings.send_settings(settings, &self.codec)
     }
 
     /// Send a new SETTINGS frame with extended CONNECT protocol enabled.
     pub(crate) fn set_enable_connect_protocol(&mut self) -> Result<(), UserError> {
         let mut settings = frame::Settings::default();
         settings.set_enable_connect_protocol(Some(1));
-        self.inner.settings.send_settings(settings)
+        self.inner.settings.send_settings(settings, &self.codec)
     }
 
     /// Returns the maximum number of concurrent streams that may be initiated
@@ -284,6 +295,8 @@ where
                 .settings
                 .poll_send(cx, &mut self.codec, &mut self.inner.streams)
         )?;
+        // The caller's frames whose turn came (see `Control`).
+        ready!(self.inner.streams.poll_control(cx, &mut self.codec))?;
         if let Some(id) = self.inner.pending_refusal {
             // Keep the refusal pending if making room requires socket progress.
             ready!(self.codec.poll_send_capacity(cx))?;
@@ -293,6 +306,10 @@ where
                 .expect("invalid RST_STREAM frame");
             self.inner.pending_refusal = None;
         }
+        // No more of the peer's frames while the caller relaying them lags behind.
+        ready!(self.inner.streams.as_dyn().poll_relay_room(cx));
+        // Nor while the data received waits to be taken (see `Recv::poll_buffered_room`).
+        ready!(self.inner.streams.poll_buffered_room(cx));
 
         Poll::Ready(Ok(()))
     }
@@ -532,18 +549,25 @@ where
 
                             // Frames that may rely on received SETTINGS
                             // follow their ACK.
-                            ready!(self.inner.settings.poll_send_acks(cx, &mut self.codec))?;
+                            ready!(self.inner.settings.poll_send_acks(
+                                cx,
+                                &mut self.codec,
+                                &mut self.inner.streams
+                            ))?;
 
                             // Ensure all window updates have been sent.
                             //
                             // This will also handle flushing `self.codec`
-                            ready!(self.inner.streams.poll_complete(
+                            if let Err(err) = ready!(self.inner.streams.poll_complete(
                                 cx,
                                 &mut self.codec,
                                 self.inner.ping_pong.preface_ping_mut()
-                            ))?;
+                            )) {
+                                self.inner.as_dyn().handle_poll2_result(Err(err))?;
+                                continue;
+                            }
 
-                            if (self.inner.error.is_some()
+                            if ((self.inner.error.is_some() && !self.inner.streams.leaves_close())
                                 || self.inner.go_away.should_close_on_idle())
                                 && !self.inner.streams.has_streams()
                             {
@@ -621,12 +645,16 @@ where
                 .as_dyn()
                 .recv_frame(ready!(Pin::new(&mut self.codec).poll_next(cx)?))?
             {
-                ReceivedFrame::Settings(frame) => {
-                    self.inner.settings.recv_settings(
+                ReceivedFrame::Settings(frame, relayed) => {
+                    // The acknowledgement of a relayed one is the relaying caller's.
+                    if self.inner.settings.recv_settings(
                         frame,
+                        relayed,
                         &mut self.codec,
                         &mut self.inner.streams,
-                    )?;
+                    )? {
+                        self.inner.streams.as_dyn().relay_settings_ack();
+                    }
                 }
                 ReceivedFrame::Refused(id) => {
                     debug_assert!(self.inner.pending_refusal.is_none());
@@ -711,6 +739,14 @@ where
     /// already closes it: that one keeps its reason, even while it waits for
     /// room.
     fn go_away_now(&mut self, e: Reason) {
+        // The caller's GOAWAY (see `Control::send_go_away`) was the connection's, or the caller
+        // closes it (see `Control::leave_close_to_caller`): it just closes.
+        if self.streams.closes_without_go_away() {
+            if !matches!(self.state, State::Closing(..) | State::Closed(..)) {
+                *self.state = State::Closing(e, Initiator::Library);
+            }
+            return;
+        }
         if self
             .go_away
             .going_away()
@@ -823,6 +859,9 @@ where
 
         // Reset all active streams
         self.streams.handle_error(e);
+        if initiator == Initiator::Library {
+            self.streams.connection_error(reason);
+        }
         self.go_away_now_data(reason, debug_data);
     }
 
@@ -853,7 +892,13 @@ where
             }
             Some(Settings(frame)) => {
                 tracing::trace!(?frame, "recv SETTINGS");
-                return Ok(ReceivedFrame::Settings(frame));
+                // A relayed one's acknowledgement is the relayed peer's.
+                let relayed = !frame.is_ack()
+                    && self.streams.relay(LoggedFrame::Settings {
+                        ack: false,
+                        params: frame.params(),
+                    });
+                return Ok(ReceivedFrame::Settings(frame, relayed));
             }
             Some(GoAway(frame)) => {
                 tracing::trace!(?frame, "recv GOAWAY");
@@ -866,6 +911,24 @@ where
             }
             Some(Ping(frame)) => {
                 tracing::trace!(?frame, "recv PING");
+                // A relayed one's acknowledgement is the relayed peer's.
+                if !frame.is_ack()
+                    && self.streams.relay(LoggedFrame::Ping {
+                        ack: false,
+                        payload: *frame.payload(),
+                    })
+                {
+                    return Ok(ReceivedFrame::Continue);
+                }
+                // So is the acknowledgement of a relayed one.
+                if frame.is_ack()
+                    && self.streams.relay_ping_ack(
+                        *frame.payload(),
+                        self.ping_pong.awaits_own_ack(frame.payload()),
+                    )
+                {
+                    return Ok(ReceivedFrame::Continue);
+                }
                 let status = self.ping_pong.recv_ping(frame);
                 if status.is_shutdown() {
                     assert!(
@@ -879,11 +942,29 @@ where
             }
             Some(WindowUpdate(frame)) => {
                 tracing::trace!(?frame, "recv WINDOW_UPDATE");
+                let logged = LoggedFrame::WindowUpdate {
+                    stream_id: frame.stream_id().into(),
+                    increment: frame.size_increment(),
+                };
                 self.streams.recv_window_update(frame)?;
+                self.streams.relay(logged);
             }
-            Some(Priority(_frame)) => {
-                tracing::trace!(?_frame, "recv PRIORITY");
-                // TODO: handle
+            Some(Priority(frame)) => {
+                tracing::trace!(?frame, "recv PRIORITY");
+                self.streams.relay(LoggedFrame::Priority {
+                    stream_id: frame.stream_id().into(),
+                    priority: frame.dependency().to_ext(),
+                });
+            }
+            Some(Unknown(frame)) => {
+                tracing::trace!(?frame, "recv unknown frame");
+                self.streams.relay(LoggedFrame::Unknown {
+                    kind: frame.kind(),
+                    flags: frame.flags(),
+                    stream_id: frame.stream_id(),
+                    length: frame.payload().len() as u32,
+                    payload: frame.payload().clone(),
+                });
             }
             None => {
                 tracing::trace!("codec closed");
@@ -901,7 +982,8 @@ where
 )]
 enum ReceivedFrame {
     Refused(StreamId),
-    Settings(frame::Settings),
+    /// A SETTINGS frame, and whether it was relayed (see `Control::relay_received`).
+    Settings(frame::Settings, bool),
     Continue,
     Done,
 }

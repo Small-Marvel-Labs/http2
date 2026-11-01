@@ -136,10 +136,13 @@
 //! [`Error`]: ../struct.Error.html
 
 use crate::codec::{Codec, SendError, UserError};
-use crate::ext::{HeadersPriority, Protocol};
+use crate::ext::{
+    ExtendedConnect, FrameLog, HeaderOrder, HeadersPriority, LoggedFrame, PrefaceFrame, Protocol,
+    ReceivedPreface,
+};
 #[cfg(feature = "unstable")]
 use crate::frame::ExperimentalSettings;
-use crate::frame::{Headers, Pseudo, Reason, Settings, StreamId};
+use crate::frame::{Headers, MAX_MAX_FRAME_SIZE, Pseudo, Reason, Settings, StreamId};
 use crate::proto::{self, Error};
 use crate::{FlowControl, PingPong, RecvStream, SendStream, tracing};
 
@@ -188,6 +191,303 @@ const CLIENT_MAGIC: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 pub struct SendRequest<B: Buf> {
     inner: proto::Streams<B, Peer>,
     pending: Option<proto::OpaqueStreamRef>,
+    preface: ReceivedPreface,
+}
+
+/// Sends frames of the caller's choosing on a live HTTP/2 client connection (see
+/// [`SendRequest::control`]); the connection's task sends them in order when their turn
+/// comes, and they end with the connection. Also tells the peer's connection preface.
+///
+/// A frame goes out when the connection next runs, unless the handle follows a request
+/// (see [`Self::after_request`]), and right ahead of the HEADERS of any request carrying a
+/// [recorded stream id](crate::ext::HeadersFrameOptions::recorded_stream_id) past the one
+/// it follows that is sent before it goes out.
+#[derive(Clone, Debug)]
+pub struct Control {
+    inner: proto::Control,
+    preface: ReceivedPreface,
+}
+
+/// The frames the peer sends past its connection preface, for a caller relaying them (see
+/// [`Control::relay_received`]).
+#[derive(Debug)]
+pub struct RelayedFrames(proto::RelayedFrames);
+
+impl RelayedFrames {
+    /// The next frame, in the order received; `None` once the connection ended.
+    pub async fn recv(&mut self) -> Option<LoggedFrame> {
+        std::future::poll_fn(|cx| self.poll_recv(cx)).await
+    }
+
+    /// Polls for the next frame, in the order received; `None` once the connection ended.
+    pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<LoggedFrame>> {
+        self.0.poll_recv(cx)
+    }
+}
+
+/// A request on its way to a connection (see [`Control::expect_request`]), which it no
+/// longer waits for once this is dropped.
+#[derive(Debug)]
+pub struct ExpectedRequest {
+    _request: proto::ExpectedRequest,
+}
+
+impl Control {
+    /// A handle whose frames follow the request recorded as `recorded` (see
+    /// [`recorded_stream_id`](crate::ext::HeadersFrameOptions::recorded_stream_id)): each
+    /// goes out once that request's HEADERS did, or once [`Self::release_request`] tells
+    /// it won't be sent here.
+    pub fn after_request(&self, recorded: u32) -> Self {
+        Control {
+            inner: self.inner.after_request(recorded),
+            preface: self.preface.clone(),
+        }
+    }
+
+    /// Sends a SETTINGS frame of exactly `params`, `(identifier, value)` in order, whatever
+    /// SETTINGS sent before await acknowledgement (RFC 9113 §6.5.3); the known parameters
+    /// apply to the connection when the peer acknowledges it, as its own do.
+    pub fn send_settings(&self, params: impl IntoIterator<Item = (u16, u32)>) {
+        let mut frame = Settings::default();
+        frame.set_wire(params.into_iter().collect());
+        self.inner.send_settings(frame);
+    }
+
+    /// Sends a PING carrying `payload`, whose acknowledgement goes to the caller relaying the
+    /// frames past the peer's preface (see [`Self::relay_received`]), if any.
+    pub fn send_ping(&self, payload: [u8; 8]) {
+        self.inner.send_ping(payload);
+    }
+
+    /// Hands over the frames the peer sends past its connection preface (see
+    /// [`Self::received_preface`], which ends as soon as it holds a SETTINGS frame from
+    /// now on) from now on, for a caller relaying them to another peer:
+    /// its SETTINGS, PINGs, WINDOW_UPDATEs and frames of types HTTP/2 doesn't define, as
+    /// [`LoggedFrame`]s in the order received, a request's stream numbered as it was
+    /// recorded (see
+    /// [`recorded_stream_id`](crate::ext::HeadersFrameOptions::recorded_stream_id)); a
+    /// WINDOW_UPDATE or unknown frame for a stream of no such request isn't handed over
+    /// (it would name another stream of the other peer's). The connection
+    /// then acknowledges neither those SETTINGS nor those PINGs itself:
+    /// [`Self::send_settings_ack`] and [`Self::send_ping_ack`] relay the other peer's
+    /// acknowledgements, a relayed SETTINGS frame applying as its acknowledgement goes out.
+    /// Once the receiver is dropped, or another call replaces it (it then gets `None`), it
+    /// acknowledges them itself again, those relayed whose acknowledgements didn't come at
+    /// once. The peer's acknowledgements of the SETTINGS and
+    /// PINGs sent for the other peer ([`Self::send_settings`], [`Self::send_ping`]) come
+    /// too, in their place among those frames, those received before the first call
+    /// first; not those of the connection's own preface, nor of the preface frames a
+    /// request carried. The receiver gets `None` once the connection ended; while it lags
+    /// behind (1,024 frames, or 1 MiB of SETTINGS and unknown frames' payloads, or 1,024
+    /// relayed SETTINGS, or 1 MiB of their payloads, awaiting acknowledgements), the
+    /// connection reads no more of the peer's frames.
+    pub fn relay_received(&self) -> RelayedFrames {
+        RelayedFrames(self.inner.relay_received(self.preface.clone()))
+    }
+
+    /// Ready once the frames sent through its handles leave room for more, fewer than
+    /// 4,096 of them, and 1 MiB of their payloads, awaiting their turn, or the connection
+    /// ended: a caller sending its own peer's frames on as they arrive reads no more of
+    /// them until then.
+    pub fn poll_room(&self, cx: &mut Context<'_>) -> Poll<()> {
+        self.inner.poll_room(cx)
+    }
+
+    /// Whether the request recorded as `recorded` (see
+    /// [`recorded_stream_id`](crate::ext::HeadersFrameOptions::recorded_stream_id)) went out
+    /// here with its body laid out as its [`SendBodyLayout`](crate::ext::SendBodyLayout)
+    /// said, so with the padding of the frames it gave.
+    pub fn lays_out_body(&self, recorded: u32) -> bool {
+        self.inner.lays_out_body(recorded)
+    }
+
+    /// Acknowledges the earliest relayed SETTINGS frame not yet acknowledged (see
+    /// [`Self::relay_received`]).
+    pub fn send_settings_ack(&self) {
+        self.inner.send_settings_ack();
+    }
+
+    /// Acknowledges a relayed PING carrying `payload` (see [`Self::relay_received`]).
+    pub fn send_ping_ack(&self, payload: [u8; 8]) {
+        self.inner.send_ping_ack(payload);
+    }
+
+    /// Sends a frame of a type HTTP/2 doesn't define, of `kind`, `flags` and `payload`, on
+    /// the connection (`stream_id` 0) or a stream numbered as [`Self::send_priority`]'s
+    /// streams are; not at all for a request this connection didn't send, nor when
+    /// `payload` is longer than the peer's SETTINGS_MAX_FRAME_SIZE as it would go out.
+    ///
+    /// # Panics
+    ///
+    /// This function panics if `payload` is longer than a frame can carry (2^24 - 1
+    /// octets).
+    pub fn send_unknown(&self, kind: u8, flags: u8, stream_id: u32, payload: &[u8]) {
+        assert!(payload.len() <= MAX_MAX_FRAME_SIZE as usize);
+        self.inner
+            .send_unknown(kind, flags, stream_id, Bytes::copy_from_slice(payload));
+    }
+
+    /// Makes the request recorded as `recorded` (see
+    /// [`recorded_stream_id`](crate::ext::HeadersFrameOptions::recorded_stream_id)), if sent
+    /// here, reset with `reason` should it be dropped before it ends (rather than CANCEL) or
+    /// reset (as [`SendStream::send_reset`] does, rather than its reason): as the client it
+    /// is relayed from reset it: at once if it went out whole. A request sent here later is
+    /// reset so too, at once after its HEADERS when those end it.
+    pub fn cancel_with(&self, recorded: u32, reason: Reason) {
+        self.inner.cancel_with(recorded, reason);
+    }
+
+    /// Sends `priority`, a PRIORITY frame numbered as the connection requests were recorded
+    /// on numbered streams (see
+    /// [`recorded_stream_id`](crate::ext::HeadersFrameOptions::recorded_stream_id)), as this
+    /// connection numbers them when it goes out: a stream below the first recorded
+    /// request's as is, one past the latest recorded request's as far past the stream that
+    /// request went out on, a dependency on a request this connection didn't send on the
+    /// root, and not at all for such a request.
+    pub fn send_priority(&self, priority: Priority) {
+        self.inner.send_priority(priority);
+    }
+
+    /// Sends a PRIORITY_UPDATE frame (RFC 9218) giving `stream_id`, numbered as
+    /// [`Self::send_priority`]'s streams are, the priority `field_value`; not at all for a
+    /// request this connection didn't send.
+    pub fn send_priority_update(&self, stream_id: u32, field_value: &[u8]) {
+        self.inner.send_priority_update(stream_id, field_value);
+    }
+
+    /// Sends `frames` right before the next request's HEADERS frame, encoded with it so
+    /// that nothing comes between, after any [preface frames](Builder::preface_frames) the
+    /// first request still carries, and as those are sent.
+    ///
+    /// # Panics
+    ///
+    /// This function panics if an undefined frame's payload is longer than a frame can
+    /// carry (2^24 - 1 octets).
+    pub fn send_before_next_request(&self, frames: impl IntoIterator<Item = PrefaceFrame>) {
+        let frames: Vec<PrefaceFrame> = frames.into_iter().collect();
+        assert!(fit(&frames));
+        self.inner.send_before_next_request(frames);
+    }
+
+    /// Sends a WINDOW_UPDATE of `increment` for the connection (`stream_id` 0) or for the
+    /// request recorded as `stream_id`, numbered as [`Self::send_priority`]'s streams are;
+    /// not at all for a request this connection didn't send, or an increment its window
+    /// can't take. It grows the window by `increment`, as the capacity released does.
+    pub fn send_window_update(&self, stream_id: u32, increment: u32) {
+        self.inner.send_window_update(stream_id, increment);
+    }
+
+    /// Tells that the request recorded as `recorded` won't be sent on this connection, so
+    /// the frames following it (see [`Self::after_request`]) no longer wait for it.
+    pub fn release_request(&self, recorded: u32) {
+        self.inner.release_request(recorded);
+    }
+
+    /// Tells that the request recorded as `recorded` is held before it goes out, here or on
+    /// another connection: the frames following it (see [`Self::after_request`]) don't wait
+    /// for it, but those about its stream wait for its HEADERS to go out here, or for
+    /// [`Self::release_request`].
+    pub fn hold_request(&self, recorded: u32) {
+        self.inner.hold_request(recorded);
+    }
+
+    /// Whether the request recorded as `recorded` went out on this connection.
+    pub fn carries(&self, recorded: u32) -> bool {
+        self.inner.carries(recorded)
+    }
+
+    /// Tells that the request recorded as `recorded` is on its way to this connection: until
+    /// it is sent here, or the [`ExpectedRequest`] returned is dropped, the frames following
+    /// a later request that don't wait for that one's HEADERS here (see
+    /// [`Self::release_request`] and [`Self::hold_request`]) wait for this one's, unless the
+    /// server's limit on concurrent streams keeps one from opening.
+    pub fn expect_request(&self, recorded: u32) -> ExpectedRequest {
+        ExpectedRequest {
+            _request: self.inner.expect_request(recorded),
+        }
+    }
+
+    /// The error code of the GOAWAY the server sent with one, if it did: it takes nothing
+    /// sent from then on, acknowledging none of the SETTINGS and PINGs still awaiting it.
+    pub fn go_away_error(&self) -> Option<Reason> {
+        self.inner.go_away_error()
+    }
+
+    /// The flow-controlled octets (padding included) of the DATA frames the connection
+    /// sent so far, which the server's connection WINDOW_UPDATEs grant back.
+    pub fn data_sent(&self) -> u64 {
+        self.inner.data_sent()
+    }
+
+    /// Sends a GOAWAY frame of `reason` and `debug_data` naming `last_stream_id`, numbered
+    /// as [`Self::send_priority`]'s streams are when it is a client-initiated one, in place
+    /// of one sent before that didn't go out yet; the connection then closes without a
+    /// GOAWAY of its own.
+    pub fn send_go_away(&self, last_stream_id: u32, reason: Reason, debug_data: &[u8]) {
+        self.inner.send_go_away(last_stream_id, reason, debug_data);
+    }
+
+    /// Leaves closing the connection to its caller, as a client relaying another's end does:
+    /// it sends no GOAWAY of its own, only those [`Self::send_go_away`] sends, and stays open
+    /// past the peer's GOAWAY until the peer closes it or its handles are dropped.
+    pub fn leave_close_to_caller(&self) {
+        self.inner.leave_close_to_caller();
+    }
+
+    /// Has the requests dropped, or whose bodies fail (see
+    /// [`SendStream::send_reset_after_data`]), from now on end with the connection rather
+    /// than each be reset, as those of a client relaying another's end do: only those
+    /// [`Self::cancel_with`] reset as their client did are.
+    pub fn end_streams_with_connection(&self) {
+        self.inner.end_streams_with_connection();
+    }
+
+    /// Calls `go_away` with each GOAWAY the peer sends: its last stream, numbered as the
+    /// connection requests were recorded on numbered it (see
+    /// [`recorded_stream_id`](crate::ext::HeadersFrameOptions::recorded_stream_id)), as the
+    /// latest request sent here on it or below it was, else as sent; its error code; its
+    /// debug data; the open requests sent here past it, which it leaves unprocessed; and
+    /// where it came in the response to each request sent here up to it, whether or not
+    /// the caller took that response's frames yet (a client of the peer gets the frames
+    /// before that point ahead of it, and those past it after it); requests as recorded.
+    pub fn on_go_away(
+        &self,
+        go_away: impl Fn(u32, Reason, Bytes, &[u32], &[(u32, crate::ext::ResponsePosition)])
+        + Send
+        + Sync
+        + 'static,
+    ) {
+        self.inner.on_go_away(go_away);
+    }
+
+    /// Calls `error` with the error code of the GOAWAY the connection sends on a connection
+    /// error it detects in what the peer sent (RFC 9113 §5.4.1), even with no stream open,
+    /// if it does.
+    pub fn on_connection_error(&self, error: impl FnOnce(Reason) + Send + 'static) {
+        self.inner.on_connection_error(error);
+    }
+
+    /// Resolves once the frames sent through this connection's handles went out on its
+    /// transport, and the requests on their way to it (see [`Self::expect_request`]) reached
+    /// it, or the connection ended.
+    pub async fn sent(&self) {
+        self.inner.sent().await;
+    }
+
+    /// Makes the receive window of the request recorded as `recorded`, if sent here, and
+    /// the connection's for the data it receives, grow only by the WINDOW_UPDATEs
+    /// [`Self::send_window_update`] sends, those of a peer that data is relayed to, rather
+    /// than by the data released. Data released otherwise, or never, as a stream closes,
+    /// still grows them, the connection's from then on announced at once.
+    pub fn mirror_stream_window(&self, recorded: u32) {
+        self.inner.mirror_stream_window(recorded);
+    }
+
+    /// The peer's connection preface, resolving once the connection received all of it
+    /// (see [`ReceivedPreface`]).
+    pub fn received_preface(&self) -> ReceivedPreface {
+        self.preface.clone()
+    }
 }
 
 /// Returns a `SendRequest` instance once it is ready to send at least one
@@ -390,6 +690,18 @@ pub struct Builder {
 
     /// Initial target receive window size for locally initiated streams.
     initial_target_stream_window_size: Option<u32>,
+    /// The exact SETTINGS parameters to send, in place of `settings`' own
+    settings_frame: Option<Vec<(u16, u32)>>,
+
+    /// Frames to send right ahead of the first request's HEADERS
+    preface_frames: Vec<PrefaceFrame>,
+
+    /// The unclaimed capacity the connection's and the streams' WINDOW_UPDATEs wait for
+    connection_window_threshold: Option<u32>,
+    stream_window_threshold: Option<u32>,
+
+    /// How many of its frames each connection logs, when recording them
+    frame_log_limit: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -401,6 +713,15 @@ impl<B> SendRequest<B>
 where
     B: Buf,
 {
+    /// A handle sending frames of the caller's choosing on this connection while it
+    /// lives: SETTINGS, PINGs, and the WINDOW_UPDATE policy.
+    pub fn control(&self) -> Control {
+        Control {
+            inner: self.inner.control(),
+            preface: self.preface.clone(),
+        }
+    }
+
     /// Returns `Ready` when the connection can initialize a new HTTP/2
     /// stream.
     ///
@@ -561,6 +882,14 @@ where
         request: Request<()>,
         end_of_stream: bool,
     ) -> Result<(ResponseFuture, SendStream<B>), crate::Error> {
+        // RFC 8441 §3: not once the peer's SETTINGS are known not to enable it.
+        let extensions = request.extensions();
+        if (extensions.get::<Protocol>().is_some() || extensions.get::<ExtendedConnect>().is_some())
+            && self.preface.is_complete()
+            && !self.extended_connect_enabled()
+        {
+            return Err(UserError::PeerDisabledExtendedConnect.into());
+        }
         self.inner
             .send_request(request, end_of_stream, self.pending.as_ref())
             .map_err(Into::into)
@@ -595,6 +924,29 @@ where
         self.inner.is_extended_connect_protocol_enabled()
     }
 
+    /// Ready once the peer's connection preface arrived, or the connection ended (see
+    /// [`ReceivedPreface`]), with whether its SETTINGS enabled the [extended CONNECT
+    /// protocol][1]: a request carrying `:protocol` ([`Protocol`] or [`ExtendedConnect`])
+    /// waits for it, as [`Self::send_request`] fails one, unsent, once they are known not
+    /// to ([RFC 8441 §3][2]).
+    ///
+    /// [1]: https://datatracker.ietf.org/doc/html/rfc8441#section-4
+    /// [2]: https://datatracker.ietf.org/doc/html/rfc8441#section-3
+    pub fn poll_extended_connect(&mut self, cx: &mut Context<'_>) -> Poll<bool> {
+        ready!(Pin::new(&mut self.preface.clone()).poll(cx));
+        Poll::Ready(self.extended_connect_enabled())
+    }
+
+    /// Whether the peer's SETTINGS, applied or received so far, enabled the extended
+    /// CONNECT protocol.
+    fn extended_connect_enabled(&self) -> bool {
+        self.inner.is_extended_connect_protocol_enabled()
+            || self
+                .preface
+                .setting(SettingId::EnableConnectProtocol.into())
+                == Some(1)
+    }
+
     /// Returns the current max send streams
     pub fn current_max_send_streams(&self) -> usize {
         self.inner.current_max_send_streams()
@@ -623,6 +975,7 @@ where
         SendRequest {
             inner: self.inner.clone(),
             pending: None,
+            preface: self.preface.clone(),
         }
     }
 }
@@ -720,6 +1073,11 @@ impl Builder {
             preface_ping: None,
             preface_ping_timeout: None,
             initial_target_stream_window_size: None,
+            settings_frame: None,
+            preface_frames: Vec::new(),
+            connection_window_threshold: None,
+            stream_window_threshold: None,
+            frame_log_limit: None,
         }
     }
 
@@ -1420,6 +1778,75 @@ impl Builder {
         self
     }
 
+    /// Sends exactly `params` as the connection preface's SETTINGS frame: each
+    /// `(identifier, value)` in order, unknown identifiers and repeats included.
+    ///
+    /// The connection then behaves as the frame says: the known parameters it carries
+    /// replace those set by [`header_table_size`], [`enable_push`],
+    /// [`max_concurrent_streams`], [`initial_window_size`], [`max_frame_size`],
+    /// [`max_header_list_size`], [`enable_connect_protocol`] and
+    /// [`no_rfc7540_priorities`], the ones it leaves out keep their protocol defaults,
+    /// and [`settings_order`] no longer applies.
+    ///
+    /// [`header_table_size`]: Self::header_table_size
+    /// [`enable_push`]: Self::enable_push
+    /// [`max_concurrent_streams`]: Self::max_concurrent_streams
+    /// [`initial_window_size`]: Self::initial_window_size
+    /// [`max_frame_size`]: Self::max_frame_size
+    /// [`max_header_list_size`]: Self::max_header_list_size
+    /// [`enable_connect_protocol`]: Self::enable_connect_protocol
+    /// [`no_rfc7540_priorities`]: Self::no_rfc7540_priorities
+    /// [`settings_order`]: Self::settings_order
+    pub fn settings_frame(&mut self, params: impl IntoIterator<Item = (u16, u32)>) -> &mut Self {
+        self.settings_frame = Some(params.into_iter().collect());
+        self
+    }
+
+    /// Sends `frames` once, in order, after the SETTINGS frame and right before the first
+    /// request's HEADERS frame, encoded with it so that nothing comes between: connection
+    /// WINDOW_UPDATEs (the connection's receive window grows by each increment, so the
+    /// [target window](Self::initial_connection_window_size) should leave it be), PRIORITY
+    /// frames, numbered as the first request's
+    /// [`recorded_stream_id`](crate::ext::HeadersFrameOptions::recorded_stream_id) says, and
+    /// frames of types HTTP/2 doesn't define, sent as given.
+    ///
+    /// # Panics
+    ///
+    /// This function panics if an undefined frame's payload is longer than a frame can
+    /// carry (2^24 - 1 octets).
+    pub fn preface_frames(&mut self, frames: impl IntoIterator<Item = PrefaceFrame>) -> &mut Self {
+        self.preface_frames = frames.into_iter().collect();
+        assert!(fit(&self.preface_frames));
+        self
+    }
+
+    /// Sends a WINDOW_UPDATE once `connection`, for the connection, or `stream`, for a
+    /// stream, bytes of received data were released since the last one, rather than once
+    /// half the window was; `None` keeps half the window.
+    pub fn window_update_thresholds(
+        &mut self,
+        connection: Option<u32>,
+        stream: Option<u32>,
+    ) -> &mut Self {
+        self.connection_window_threshold = connection;
+        self.stream_window_threshold = stream;
+        self
+    }
+
+    /// Records the frames each connection sends that shape its HTTP/2 fingerprint.
+    ///
+    /// Each connection logs the frames it sends but DATA, in wire order, up to `limit` of
+    /// them, in a [`FrameLog`], and those it receives but DATA in another, and each
+    /// response carries a [`HeadersFrame`](crate::ext::HeadersFrame) extension with its
+    /// request's HEADERS frame's stream, priority fields and pseudo-header order, and
+    /// both logs.
+    ///
+    /// Not recorded by default.
+    pub fn record_frames(&mut self, limit: usize) -> &mut Self {
+        self.frame_log_limit = Some(limit);
+        self
+    }
+
     /// Creates a new configured HTTP/2 client backed by `io`.
     ///
     /// It is expected that `io` already be in an appropriate state to commence
@@ -1584,6 +2011,14 @@ impl Default for Builder {
     }
 }
 
+/// Whether each of `frames` fits in a frame (see [`Builder::preface_frames`]).
+fn fit(frames: &[PrefaceFrame]) -> bool {
+    frames.iter().all(|frame| match frame {
+        PrefaceFrame::Unknown(frame) => frame.payload.len() <= MAX_MAX_FRAME_SIZE as usize,
+        _ => true,
+    })
+}
+
 /// Creates a new configured HTTP/2 client with default configuration
 /// values backed by `io`.
 ///
@@ -1643,9 +2078,13 @@ where
 {
     async fn handshake2(
         io: T,
-        builder: Builder,
+        mut builder: Builder,
     ) -> Result<(SendRequest<B>, Connection<T, B>), crate::Error> {
         tracing::debug!("preparing client connection preface");
+
+        if let Some(params) = builder.settings_frame.take() {
+            builder.settings.set_wire(params);
+        }
 
         let initial_stream_window = builder
             .initial_target_stream_window_size
@@ -1696,13 +2135,28 @@ where
             codec.set_max_write_buffer_size(max);
         }
 
-        if let Some(max) = builder.settings.max_header_list_size() {
+        let wire = builder.settings.is_wire();
+        if let Some(max) = builder.settings.max_header_list_size().filter(|_| !wire) {
             codec.set_max_recv_header_list_size(max as usize);
         }
 
-        // Send initial settings frame
+        let frame_log = builder.frame_log_limit.map(FrameLog::new);
+        if let Some(log) = &frame_log {
+            codec.set_frame_log(log.clone());
+        }
+        let received_frame_log = builder.frame_log_limit.map(FrameLog::new);
+        if let Some(log) = &received_frame_log {
+            codec.set_received_frame_log(log.clone());
+        }
+        let preface = ReceivedPreface::default();
+        codec.set_received_preface(&preface);
+
+        // Send initial settings frame, the connection's own: a relaying caller's peer
+        // acknowledged its own preface's
+        let mut settings = builder.settings.clone();
+        settings.set_own();
         codec
-            .buffer((builder.settings.clone()).into())
+            .buffer(settings.into())
             .expect("invalid SETTINGS frame");
 
         tracing::debug!("client connection preface and initial settings buffered");
@@ -1724,11 +2178,17 @@ where
                 priorities: builder.priorities,
                 preface_ping: builder.preface_ping,
                 preface_ping_timeout: builder.preface_ping_timeout,
+                preface_frames: builder.preface_frames,
+                connection_window_threshold: builder.connection_window_threshold,
+                stream_window_threshold: builder.stream_window_threshold,
+                frame_log,
+                received_frame_log,
             },
         );
         let send_request = SendRequest {
             inner: inner.streams().clone(),
             pending: None,
+            preface,
         };
 
         let mut connection = Connection { inner };
@@ -2070,6 +2530,7 @@ impl Peer {
         id: StreamId,
         request: Request<()>,
         protocol: Option<Protocol>,
+        order: Option<HeaderOrder>,
         end_of_stream: bool,
         pseudo_order: Option<PseudoOrder>,
         stream_dependency: Option<StreamDependency>,
@@ -2128,6 +2589,9 @@ impl Peer {
 
         // Create the HEADERS frame
         let mut headers_frame = Headers::new(id, pseudo, headers);
+        if let Some(order) = order {
+            headers_frame.set_header_order(order);
+        }
         if let Some(stream_dep) = stream_dependency {
             headers_frame.set_stream_dependency(stream_dep);
         }

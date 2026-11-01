@@ -47,6 +47,13 @@ pub struct FlowControl {
     /// This can go negative if a user declares a smaller target window than
     /// the peer knows about.
     available: Window,
+
+    /// The unclaimed capacity a WINDOW_UPDATE waits for, instead of half the window.
+    threshold: Option<WindowSize>,
+
+    /// Whether the window grows only by the WINDOW_UPDATEs of a peer the data received is
+    /// relayed to (see [`Self::set_mirror`]).
+    mirror: bool,
 }
 
 impl FlowControl {
@@ -54,7 +61,28 @@ impl FlowControl {
         FlowControl {
             window_size: Window(0),
             available: Window(0),
+            threshold: None,
+            mirror: false,
         }
+    }
+
+    /// Sends a WINDOW_UPDATE once `threshold` bytes of capacity are unclaimed rather than
+    /// half the window; `None` goes back to half the window.
+    pub fn set_threshold(&mut self, threshold: Option<WindowSize>) {
+        self.threshold = threshold;
+    }
+
+    /// Makes the window grow only by the WINDOW_UPDATEs of a peer the data received is
+    /// relayed to, [`Self::inc_recv_window`]'s, rather than by the data released, which
+    /// then assigns no capacity.
+    pub fn set_mirror(&mut self) {
+        self.mirror = true;
+    }
+
+    /// Whether the window grows only by a relaying peer's WINDOW_UPDATEs (see
+    /// [`Self::set_mirror`]).
+    pub fn is_mirror(&self) -> bool {
+        self.mirror
     }
 
     /// Returns the window size as known by the peer
@@ -89,9 +117,12 @@ impl FlowControl {
     ///
     /// If there is no available bytes to be reclaimed, or the number of
     /// available bytes does not reach the threshold, this returns `None`.
+    /// A threshold beyond the whole window, `in_flight` bytes of which the consumer
+    /// holds, is one the unclaimed capacity never reaches: the increment is the threshold
+    /// then, growing the window (see [`Self::window_update_sent`]).
     ///
     /// This represents pending outbound WINDOW_UPDATE frames.
-    pub fn unclaimed_capacity(&self) -> Option<WindowSize> {
+    pub fn unclaimed_capacity(&self, in_flight: WindowSize) -> Option<WindowSize> {
         let available = self.available;
 
         if self.window_size >= available {
@@ -99,9 +130,18 @@ impl FlowControl {
         }
 
         let unclaimed = available.0 - self.window_size.0;
-        let threshold = self.window_size.0 / UNCLAIMED_DENOMINATOR * UNCLAIMED_NUMERATOR;
+        if self.mirror {
+            return None;
+        }
+        let threshold = self.threshold.map_or(
+            self.window_size.0 / UNCLAIMED_DENOMINATOR * UNCLAIMED_NUMERATOR,
+            |threshold| threshold.min(MAX_WINDOW_SIZE) as i32,
+        );
 
-        if unclaimed < threshold {
+        if i64::from(threshold) > i64::from(available.0) + i64::from(in_flight) {
+            let room = MAX_WINDOW_SIZE as i32 - self.window_size.0;
+            Some(threshold.min(room).max(unclaimed) as WindowSize)
+        } else if unclaimed < threshold {
             None
         } else {
             Some(unclaimed as WindowSize)
@@ -130,6 +170,32 @@ impl FlowControl {
         );
 
         self.window_size = Window(val);
+        Ok(())
+    }
+
+    /// Records a WINDOW_UPDATE of `incr`, [`Self::unclaimed_capacity`]'s, sent: whatever
+    /// of it the unclaimed capacity doesn't cover grows the window.
+    pub fn window_update_sent(&mut self, incr: WindowSize) -> Result<(), Reason> {
+        let unclaimed = self.available.0 - self.window_size.0;
+        if let Some(grown) = (incr as i32)
+            .checked_sub(unclaimed)
+            .filter(|grown| *grown > 0)
+        {
+            self.available.increase_by(grown as WindowSize)?;
+        }
+        self.inc_window(incr)
+    }
+
+    /// Increase the recv-side window size, leaving the unclaimed capacity as is.
+    ///
+    /// This is called when sending a WINDOW_UPDATE frame of our own.
+    pub fn inc_recv_window(&mut self, sz: WindowSize) -> Result<(), Reason> {
+        if sz == 0 || sz > MAX_WINDOW_SIZE {
+            return Err(Reason::FLOW_CONTROL_ERROR);
+        }
+        let available = self.available.add(sz)?;
+        self.inc_window(sz)?;
+        self.available = available;
         Ok(())
     }
 
